@@ -17,7 +17,7 @@ services:
       - key: OPENAI_MODEL
         value: gpt-5.4-mini
       - key: DATABASE_PATH
-        value: /var/data/family_finance.sqlite3
+        value: /var/data/family_finance_imported.sqlite3
       - key: RECEIPTS_DIR
         value: /var/data/receipts
     disk:
