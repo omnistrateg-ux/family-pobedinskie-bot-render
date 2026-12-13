@@ -16,6 +16,10 @@ services:
         sync: false
       - key: OPENAI_MODEL
         value: gpt-5.4-mini
+      - key: CLOUD_ONLY
+        value: true
+      - key: CLOUD_DATA_ROOT
+        value: /var/data
       - key: DATABASE_PATH
         value: /var/data/family_finance_imported.sqlite3
       - key: RECEIPTS_DIR

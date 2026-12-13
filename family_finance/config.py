@@ -17,6 +17,14 @@ class Settings:
     receipts_dir: Path
 
 
+def _is_inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def load_settings() -> Settings:
     load_dotenv()
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -29,6 +37,22 @@ def load_settings() -> Settings:
         os.getenv("DATABASE_PATH", "data/family_finance.sqlite3")
     ).expanduser()
     receipts_dir = Path(os.getenv("RECEIPTS_DIR", "receipts")).expanduser()
+    cloud_only = os.getenv("CLOUD_ONLY", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    if cloud_only:
+        cloud_root = Path(os.getenv("CLOUD_DATA_ROOT", "/var/data")).expanduser()
+        if not database_path.is_absolute() or not _is_inside(database_path, cloud_root):
+            raise RuntimeError(
+                "Cloud-only mode: DATABASE_PATH must be inside /var/data"
+            )
+        if not receipts_dir.is_absolute() or not _is_inside(receipts_dir, cloud_root):
+            raise RuntimeError(
+                "Cloud-only mode: RECEIPTS_DIR must be inside /var/data"
+            )
 
     return Settings(
         telegram_bot_token=token,
