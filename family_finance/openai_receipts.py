@@ -19,6 +19,7 @@ class ReceiptItem:
 
 @dataclass(frozen=True)
 class ReceiptData:
+    is_receipt: bool
     amount: Decimal | None
     merchant: str | None
     category: str | None
@@ -49,13 +50,16 @@ async def recognize_receipt(
                         "type": "input_text",
                         "text": (
                             "Распознай кассовый чек. Верни только JSON без markdown: "
-                            '{"amount": число или null, "merchant": строка или null, '
+                            '{"is_receipt": true или false, "amount": число или null, '
+                            '"merchant": строка или null, '
                             '"category": одна из ["питание","спорт","одежда","образование",'
                             '"развлечения","транспорт","здоровье","дом","другое"], '
                             '"items": [{"name": строка, "quantity": число или null, '
                             '"unit_price": число или null, "total": число или null}]}.'
-                            " В items перечисли все видимые товарные позиции. Не выдумывай "
-                            "нечитаемые названия, количества или цены."
+                            " В items перечисли все видимые товарные позиции. Если на фото "
+                            "не кассовый чек, поставь is_receipt=false, а остальные поля "
+                            "верни пустыми. Не выдумывай нечитаемые названия, количества "
+                            "или цены."
                         ),
                     },
                     {
@@ -89,6 +93,15 @@ async def recognize_receipt(
         raise ValueError("OpenAI response did not contain output_text")
 
     parsed = json.loads(output_text)
+    is_receipt = bool(parsed.get("is_receipt", True))
+    if not is_receipt:
+        return ReceiptData(
+            is_receipt=False,
+            amount=None,
+            merchant=None,
+            category=None,
+            items=(),
+        )
     amount = _decimal_or_none(parsed.get("amount"))
     items: list[ReceiptItem] = []
     for raw_item in parsed.get("items") or []:
@@ -106,6 +119,7 @@ async def recognize_receipt(
             )
         )
     return ReceiptData(
+        is_receipt=True,
         amount=amount,
         merchant=parsed.get("merchant"),
         category=parsed.get("category"),
@@ -133,7 +147,12 @@ async def answer_finance_question(
                             "используя только переданные данные. Для вопросов о количестве "
                             "товаров суммируй quantity. Если quantity не распознано, прямо "
                             "скажи, что точное количество определить нельзя. Не выдумывай "
-                            "товары, суммы, даты или магазины. Денежные суммы указывай в рублях."
+                            "товары, суммы, даты или магазины. Денежные суммы указывай в рублях. "
+                            "Записи record_type=cash_movement — это движения денег помощника: "
+                            "transfer — перевод владельца, accounting — деньги из бухгалтерии, "
+                            "refund_card — возврат на карту, opening_balance — начальный остаток. "
+                            "Суммируй подходящие записи, когда вопрос касается переводов или "
+                            "остатка. Отвечай обычным текстом без Markdown и звёздочек."
                         ),
                     }
                 ],
@@ -174,5 +193,5 @@ async def answer_finance_question(
                     break
     if not output_text:
         raise ValueError("OpenAI response did not contain output_text")
-    return str(output_text).strip()
+    return str(output_text).strip().replace("**", "").replace("__", "")
 

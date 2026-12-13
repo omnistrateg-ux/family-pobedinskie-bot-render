@@ -37,7 +37,10 @@ async def main() -> None:
             failed += 1
             print(f"Receipt {expense.id}: failed ({type(error).__name__})")
             continue
-        if recognized.items:
+        if not recognized.is_receipt:
+            skipped += 1
+            print(f"Receipt {expense.id}: image is not a receipt")
+        elif recognized.items:
             ledger.replace_receipt_items(expense.id, recognized.items)
             processed += 1
             print(f"Receipt {expense.id}: saved {len(recognized.items)} item(s)")

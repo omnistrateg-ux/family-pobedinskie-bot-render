@@ -286,6 +286,38 @@ def test_assistant_balance_and_partial_refund(tmp_path):
     assert ledger.assistant_balance(444) == Decimal("13000")
 
 
+def test_owner_question_context_includes_assistant_cash_movements(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=444,
+        role="assistant",
+        display_name="Помощник",
+        beneficiary=None,
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="transfer",
+        amount=Decimal("200000"),
+        created_at="2026-12-06T12:00:00+03:00",
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="transfer",
+        amount=Decimal("200000"),
+        created_at="2026-12-11T12:00:00+03:00",
+    )
+
+    context = ledger.finance_question_context()
+    transfers = [
+        row
+        for row in context
+        if row.get("record_type") == "cash_movement"
+        and row.get("kind") == "transfer"
+    ]
+
+    assert [row["amount"] for row in transfers] == ["200000", "200000"]
+
+
 def test_full_refund_removes_expense_from_report(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite3")
     ledger.upsert_user(

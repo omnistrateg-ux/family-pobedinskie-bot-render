@@ -1078,6 +1078,7 @@ class TelegramBot:
         merchant = None
         category = None
         receipt_items: tuple[object, ...] = ()
+        is_receipt = True
         recognition_note = ""
         if self.settings.openai_api_key:
             try:
@@ -1090,10 +1091,19 @@ class TelegramBot:
                 merchant = receipt.merchant
                 category = receipt.category
                 receipt_items = receipt.items
-                recognition_note = (
-                    f"Сумма: {amount:.2f} ₽\n" if amount is not None else "Сумма не распознана\n"
-                )
-                recognition_note += f"Магазин: {merchant or 'не распознан'}\nКатегория: {category or 'не определена'}"
+                is_receipt = receipt.is_receipt
+                if not is_receipt:
+                    recognition_note = "На фотографии не найден кассовый чек."
+                else:
+                    recognition_note = (
+                        f"Сумма: {amount:.2f} ₽\n"
+                        if amount is not None
+                        else "Сумма не распознана\n"
+                    )
+                    recognition_note += (
+                        f"Магазин: {merchant or 'не распознан'}\n"
+                        f"Категория: {category or 'не определена'}"
+                    )
             except Exception:
                 LOGGER.exception("Receipt recognition failed")
                 recognition_note = "Фото сохранено, но распознать чек не удалось."
@@ -1150,7 +1160,9 @@ class TelegramBot:
                 rejection_reasons.append(
                     "не указан префикс Вика, Егор, Марик или Автотранспорт"
                 )
-        if amount is None:
+        if not is_receipt:
+            rejection_reasons.append("на фотографии не найден кассовый чек")
+        elif amount is None:
             rejection_reasons.append("не удалось прочитать итоговую сумму")
         if driver and driver.role == "assistant" and not note:
             rejection_reasons.append("не добавлено короткое описание расхода")

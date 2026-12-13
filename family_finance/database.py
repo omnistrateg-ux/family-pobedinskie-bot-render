@@ -574,6 +574,7 @@ class Ledger:
                 ).fetchall()
                 result.append(
                     {
+                        "record_type": "expense",
                         "receipt_id": expense.id,
                         "created_at": expense.created_at,
                         "sender_telegram_id": expense.telegram_user_id,
@@ -601,6 +602,33 @@ class Ledger:
                             for item in item_rows
                         ],
                     }
+                )
+            if receipt_id is None:
+                movement_rows = connection.execute(
+                    """
+                    SELECT cash_movements.*, bot_users.display_name AS sender_name
+                    FROM cash_movements
+                    LEFT JOIN bot_users
+                      ON bot_users.telegram_user_id = cash_movements.telegram_user_id
+                    WHERE cash_movements.status = 'confirmed'
+                    ORDER BY cash_movements.created_at DESC, cash_movements.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                result.extend(
+                    {
+                        "record_type": "cash_movement",
+                        "movement_id": int(row["id"]),
+                        "created_at": str(row["created_at"]),
+                        "sender_telegram_id": int(row["telegram_user_id"]),
+                        "sender": row["sender_name"],
+                        "kind": str(row["kind"]),
+                        "amount": str(Decimal(int(row["amount_kopecks"])) / 100),
+                        "reference_expense_id": row["reference_expense_id"],
+                        "note": row["note"],
+                    }
+                    for row in movement_rows
                 )
         return result
 
