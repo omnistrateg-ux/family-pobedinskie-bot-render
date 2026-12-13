@@ -9,4 +9,5 @@ tmp/
 .DS_Store
 test_receipt.jpg
 *.sqlite3
+artifacts/*.svg.png
 

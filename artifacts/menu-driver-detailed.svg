@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="750" height="1600" viewBox="0 0 750 1600">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#17212b"/><stop offset="1" stop-color="#080b0f"/>
+    </linearGradient>
+  </defs>
+  <rect width="750" height="1600" rx="48" fill="url(#bg)"/>
+  <rect x="0" y="0" width="750" height="130" rx="48" fill="#243342"/>
+  <text x="38" y="80" font-family="-apple-system,Arial" font-size="52" fill="#fff">‹</text>
+  <text x="375" y="62" text-anchor="middle" font-family="-apple-system,Arial" font-size="33" font-weight="700" fill="#fff">Familypobedinskie</text>
+  <text x="375" y="99" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" fill="#aebdca">бот · сотрудник / водитель</text>
+
+  <rect x="28" y="165" width="440" height="84" rx="28" fill="#263746"/>
+  <text x="58" y="218" font-family="-apple-system,Arial" font-size="29" fill="#fff">Куда отнести чек?</text>
+
+  <rect x="28" y="270" width="214" height="82" rx="16" fill="#2f7fc1"/>
+  <rect x="257" y="270" width="214" height="82" rx="16" fill="#2f7fc1"/>
+  <rect x="486" y="270" width="236" height="82" rx="16" fill="#2f7fc1"/>
+  <text x="135" y="322" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Вика</text>
+  <text x="364" y="322" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Марик</text>
+  <text x="604" y="322" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Егор</text>
+
+  <rect x="28" y="367" width="694" height="82" rx="16" fill="#2f7fc1"/>
+  <text x="375" y="419" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Несколько детей</text>
+
+  <rect x="28" y="464" width="337" height="82" rx="16" fill="#2f7fc1"/>
+  <rect x="380" y="464" width="342" height="82" rx="16" fill="#2f7fc1"/>
+  <text x="196" y="516" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Автотранспорт</text>
+  <text x="551" y="516" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Личное</text>
+
+  <rect x="58" y="590" width="634" height="108" rx="24" fill="#10202d" stroke="#31536b" stroke-width="2"/>
+  <text x="375" y="632" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" font-weight="600" fill="#74b6e5">Обычный вариант</text>
+  <text x="375" y="671" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" fill="#d5e0e8">Выбрать одну графу → отправить фото чека</text>
+
+  <line x1="60" y1="760" x2="690" y2="760" stroke="#46535e" stroke-width="2"/>
+  <rect x="172" y="732" width="406" height="56" rx="28" fill="#17212b"/>
+  <text x="375" y="768" text-anchor="middle" font-family="-apple-system,Arial" font-size="23" font-weight="600" fill="#aebdca">ЕСЛИ ЧЕК НА НЕСКОЛЬКИХ ДЕТЕЙ</text>
+
+  <rect x="28" y="830" width="440" height="84" rx="28" fill="#263746"/>
+  <text x="58" y="883" font-family="-apple-system,Arial" font-size="29" fill="#fff">Каких детей отметить?</text>
+
+  <rect x="28" y="935" width="337" height="82" rx="16" fill="#2f7fc1"/>
+  <rect x="380" y="935" width="342" height="82" rx="16" fill="#2f7fc1"/>
+  <text x="196" y="987" text-anchor="middle" font-family="-apple-system,Arial" font-size="25" font-weight="600" fill="#fff">Вика + Егор</text>
+  <text x="551" y="987" text-anchor="middle" font-family="-apple-system,Arial" font-size="25" font-weight="600" fill="#fff">Вика + Марик</text>
+
+  <rect x="28" y="1032" width="337" height="82" rx="16" fill="#2f7fc1"/>
+  <rect x="380" y="1032" width="342" height="82" rx="16" fill="#2f7fc1"/>
+  <text x="196" y="1084" text-anchor="middle" font-family="-apple-system,Arial" font-size="25" font-weight="600" fill="#fff">Егор + Марик</text>
+  <text x="551" y="1084" text-anchor="middle" font-family="-apple-system,Arial" font-size="25" font-weight="600" fill="#fff">Все трое</text>
+
+  <rect x="58" y="1160" width="634" height="148" rx="24" fill="#10202d" stroke="#31536b" stroke-width="2"/>
+  <text x="375" y="1204" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" font-weight="600" fill="#74b6e5">Важно</text>
+  <text x="375" y="1244" text-anchor="middle" font-family="-apple-system,Arial" font-size="23" fill="#d5e0e8">Бот только отмечает выбранных детей.</text>
+  <text x="375" y="1279" text-anchor="middle" font-family="-apple-system,Arial" font-size="23" fill="#d5e0e8">Сумма автоматически не делится.</text>
+
+  <rect x="28" y="1360" width="694" height="92" rx="26" fill="#263746"/>
+  <text x="375" y="1417" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">Выбрано → теперь отправьте фото чека</text>
+  <text x="375" y="1542" text-anchor="middle" font-family="-apple-system,Arial" font-size="22" fill="#777f86">Подробное меню водителя</text>
+</svg>

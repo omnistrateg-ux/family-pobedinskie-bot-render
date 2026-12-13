@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="750" height="1280" viewBox="0 0 750 1280">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d1626"/><stop offset="1" stop-color="#08090d"/>
+    </linearGradient>
+  </defs>
+  <rect width="750" height="1280" rx="48" fill="url(#bg)"/>
+  <rect x="0" y="0" width="750" height="130" rx="48" fill="#30253a"/>
+  <text x="38" y="80" font-family="-apple-system,Arial" font-size="52" fill="#fff">‹</text>
+  <text x="375" y="62" text-anchor="middle" font-family="-apple-system,Arial" font-size="33" font-weight="700" fill="#fff">Familypobedinskie</text>
+  <text x="375" y="99" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" fill="#b7aabc">бот · владелец</text>
+  <rect x="28" y="175" width="580" height="118" rx="30" fill="#33283a"/>
+  <text x="58" y="226" font-family="-apple-system,Arial" font-size="28" fill="#fff">Главное меню владельца.</text>
+  <text x="58" y="266" font-family="-apple-system,Arial" font-size="24" fill="#cfc6d4">Все отчёты открываются внутри «Расходы».</text>
+  <rect x="25" y="850" width="700" height="72" rx="36" fill="#25262b" stroke="#414247"/>
+  <text x="62" y="895" font-family="-apple-system,Arial" font-size="26" fill="#9c9da2">Выберите действие</text>
+  <rect x="0" y="945" width="750" height="335" rx="38" fill="#121315"/>
+  <rect x="30" y="975" width="337" height="105" rx="18" fill="#3e3f43"/>
+  <rect x="383" y="975" width="337" height="105" rx="18" fill="#3e3f43"/>
+  <rect x="30" y="1095" width="690" height="105" rx="18" fill="#3e3f43"/>
+  <text x="198" y="1041" text-anchor="middle" font-family="-apple-system,Arial" font-size="28" font-weight="600" fill="#fff">🧾 Новый чек</text>
+  <text x="551" y="1041" text-anchor="middle" font-family="-apple-system,Arial" font-size="28" font-weight="600" fill="#fff">📊 Расходы</text>
+  <text x="375" y="1161" text-anchor="middle" font-family="-apple-system,Arial" font-size="30" font-weight="600" fill="#fff">💬 Вопрос</text>
+  <text x="375" y="1250" text-anchor="middle" font-family="-apple-system,Arial" font-size="21" fill="#777a80">Актуальное меню</text>
+</svg>

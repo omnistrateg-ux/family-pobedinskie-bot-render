@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="750" height="1280" viewBox="0 0 750 1280">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#17212b"/><stop offset="1" stop-color="#080b0f"/>
+    </linearGradient>
+  </defs>
+  <rect width="750" height="1280" rx="48" fill="url(#bg)"/>
+  <rect x="0" y="0" width="750" height="130" rx="48" fill="#243342"/>
+  <text x="38" y="80" font-family="-apple-system,Arial" font-size="52" fill="#fff">‹</text>
+  <text x="375" y="62" text-anchor="middle" font-family="-apple-system,Arial" font-size="33" font-weight="700" fill="#fff">Familypobedinskie</text>
+  <text x="375" y="99" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" fill="#aebdca">бот · сотрудник / водитель</text>
+  <rect x="28" y="175" width="610" height="158" rx="30" fill="#263746"/>
+  <text x="58" y="226" font-family="-apple-system,Arial" font-size="28" fill="#fff">Нажмите «Новый чек»,</text>
+  <text x="58" y="266" font-family="-apple-system,Arial" font-size="28" fill="#fff">выберите графу и отправьте фото.</text>
+  <text x="58" y="307" font-family="-apple-system,Arial" font-size="23" fill="#aebdca">Отчёты и чужие чеки недоступны.</text>
+  <rect x="25" y="830" width="700" height="72" rx="36" fill="#25282c" stroke="#41464b"/>
+  <text x="62" y="875" font-family="-apple-system,Arial" font-size="26" fill="#9c9fa3">Нажмите «Новый чек»</text>
+  <rect x="0" y="925" width="750" height="355" rx="38" fill="#111315"/>
+  <rect x="30" y="960" width="690" height="105" rx="18" fill="#3e4144"/>
+  <rect x="30" y="1080" width="690" height="105" rx="18" fill="#3e4144"/>
+  <text x="375" y="1027" text-anchor="middle" font-family="-apple-system,Arial" font-size="31" font-weight="600" fill="#fff">🧾 Новый чек</text>
+  <text x="375" y="1147" text-anchor="middle" font-family="-apple-system,Arial" font-size="31" font-weight="600" fill="#fff">ℹ️ Помощь</text>
+  <text x="375" y="1250" text-anchor="middle" font-family="-apple-system,Arial" font-size="21" fill="#777a80">Актуальное меню</text>
+</svg>
