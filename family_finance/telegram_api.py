@@ -26,6 +26,7 @@ ASSISTANT_CATEGORIES = (
     "Офис",
     "Сиделка",
 )
+MENU_REFRESH_VERSION = "2026-12-13-simple-menus-v1"
 
 
 class TelegramBot:
@@ -108,6 +109,37 @@ class TelegramBot:
         if user and user.role == "assistant":
             return self.assistant_keyboard()
         return self.selection_keyboard()
+
+    async def refresh_role_menus_once(self) -> None:
+        targets: dict[int, tuple[str, dict[str, Any]]] = {}
+        owner_id = self.owner_id()
+        if owner_id is not None:
+            targets[owner_id] = (
+                "Меню обновлено. Основные действия собраны в трёх кнопках.",
+                self.selection_keyboard(True),
+            )
+        for user in self.ledger.list_active_users():
+            if user.role == "assistant":
+                text = "Меню обновлено. Выберите графу расхода или операцию с деньгами."
+                keyboard = self.assistant_keyboard()
+            else:
+                text = "Меню обновлено. Для нового чека нажмите «Новый чек»."
+                keyboard = self.selection_keyboard()
+            targets[user.telegram_user_id] = (text, keyboard)
+
+        for telegram_user_id, (text, keyboard) in targets.items():
+            marker = f"menu_refresh:{MENU_REFRESH_VERSION}:{telegram_user_id}"
+            if self.ledger.get_setting(marker):
+                continue
+            try:
+                await self.send_message(telegram_user_id, text, keyboard)
+            except (httpx.HTTPError, RuntimeError):
+                LOGGER.exception(
+                    "Could not refresh menu for Telegram user %s",
+                    telegram_user_id,
+                )
+                continue
+            self.ledger.set_setting(marker, "sent")
 
     @staticmethod
     def owner_panel_keyboard() -> dict[str, Any]:
@@ -1570,6 +1602,7 @@ class TelegramBot:
         self.username = str(me.get("username", ""))
         LOGGER.info("Bot @%s started", self.username)
         await self.api("deleteWebhook", drop_pending_updates=False)
+        await self.refresh_role_menus_once()
         while True:
             try:
                 updates = await self.api(
