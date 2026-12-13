@@ -133,6 +133,15 @@ class Ledger:
                     FOREIGN KEY(expense_id) REFERENCES expenses(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS imported_records (
+                    source_key TEXT PRIMARY KEY,
+                    source_name TEXT NOT NULL,
+                    source_row INTEGER NOT NULL,
+                    record_type TEXT NOT NULL,
+                    record_id INTEGER NOT NULL,
+                    imported_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_expenses_created_at
                     ON expenses(created_at);
                 CREATE INDEX IF NOT EXISTS idx_expenses_beneficiary
@@ -334,6 +343,7 @@ class Ledger:
         receipt_path: str | None = None,
         receipt_group: str | None = None,
         status: str = "pending",
+        created_at: str | None = None,
     ) -> int:
         amount_kopecks = int(amount * 100) if amount is not None else None
         receipt_group = receipt_group or f"expense-{uuid.uuid4().hex}"
@@ -346,7 +356,8 @@ class Ledger:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                    created_at
+                    or datetime.now().astimezone().isoformat(timespec="seconds"),
                     telegram_user_id,
                     beneficiary,
                     amount_kopecks,
@@ -359,6 +370,59 @@ class Ledger:
                 ),
             )
             return int(cursor.lastrowid)
+
+    def import_expense(
+        self,
+        *,
+        source_key: str,
+        source_name: str,
+        source_row: int,
+        created_at: str,
+        telegram_user_id: int,
+        beneficiary: str,
+        amount: Decimal,
+        note: str | None,
+    ) -> int | None:
+        with self.connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM imported_records WHERE source_key = ?",
+                (source_key,),
+            ).fetchone():
+                return None
+            cursor = connection.execute(
+                """
+                INSERT INTO expenses(
+                    created_at, telegram_user_id, beneficiary, amount_kopecks,
+                    category, note, receipt_group, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed')
+                """,
+                (
+                    created_at,
+                    telegram_user_id,
+                    beneficiary,
+                    int(amount * 100),
+                    beneficiary.lower(),
+                    note,
+                    f"import-{source_key}",
+                ),
+            )
+            expense_id = int(cursor.lastrowid)
+            connection.execute(
+                """
+                INSERT INTO imported_records(
+                    source_key, source_name, source_row, record_type,
+                    record_id, imported_at
+                ) VALUES (?, ?, ?, 'expense', ?, ?)
+                """,
+                (
+                    source_key,
+                    source_name,
+                    source_row,
+                    expense_id,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                ),
+            )
+            return expense_id
 
     def update_beneficiary(self, expense_id: int, beneficiary: str) -> None:
         with self.connect() as connection:
@@ -659,6 +723,7 @@ class Ledger:
         amount: Decimal,
         reference_expense_id: int | None = None,
         note: str | None = None,
+        created_at: str | None = None,
     ) -> int:
         if amount <= 0:
             raise ValueError("Amount must be positive")
@@ -671,7 +736,8 @@ class Ledger:
                 ) VALUES (?, ?, ?, ?, ?, ?, 'confirmed')
                 """,
                 (
-                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                    created_at
+                    or datetime.now().astimezone().isoformat(timespec="seconds"),
                     telegram_user_id,
                     kind,
                     int(amount * 100),
@@ -680,6 +746,57 @@ class Ledger:
                 ),
             )
             return int(cursor.lastrowid)
+
+    def import_cash_movement(
+        self,
+        *,
+        source_key: str,
+        source_name: str,
+        source_row: int,
+        created_at: str,
+        telegram_user_id: int,
+        kind: str,
+        amount: Decimal,
+        note: str | None,
+    ) -> int | None:
+        with self.connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM imported_records WHERE source_key = ?",
+                (source_key,),
+            ).fetchone():
+                return None
+            cursor = connection.execute(
+                """
+                INSERT INTO cash_movements(
+                    created_at, telegram_user_id, kind, amount_kopecks,
+                    note, status
+                ) VALUES (?, ?, ?, ?, ?, 'confirmed')
+                """,
+                (
+                    created_at,
+                    telegram_user_id,
+                    kind,
+                    int(amount * 100),
+                    note,
+                ),
+            )
+            movement_id = int(cursor.lastrowid)
+            connection.execute(
+                """
+                INSERT INTO imported_records(
+                    source_key, source_name, source_row, record_type,
+                    record_id, imported_at
+                ) VALUES (?, ?, ?, 'cash_movement', ?, ?)
+                """,
+                (
+                    source_key,
+                    source_name,
+                    source_row,
+                    movement_id,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                ),
+            )
+            return movement_id
 
     def add_refund(
         self,
@@ -729,7 +846,9 @@ class Ledger:
                 SELECT COALESCE(SUM(amount_kopecks), 0) AS total
                 FROM cash_movements
                 WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND kind IN ('transfer', 'accounting', 'refund_card')
+                  AND kind IN (
+                      'opening_balance', 'transfer', 'accounting', 'refund_card'
+                  )
                 """,
                 (telegram_user_id,),
             ).fetchone()
@@ -774,6 +893,7 @@ class Ledger:
             ).fetchone()
         by_kind = {str(row["kind"]): Decimal(int(row["total"])) / 100 for row in movements}
         return {
+            "opening": by_kind.get("opening_balance", Decimal("0")),
             "transfer": by_kind.get("transfer", Decimal("0")),
             "accounting": by_kind.get("accounting", Decimal("0")),
             "refund": by_kind.get("refund_card", Decimal("0")),

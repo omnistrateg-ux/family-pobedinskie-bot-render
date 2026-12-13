@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from collections import defaultdict
+from decimal import Decimal
+
+from family_finance.config import load_settings
+from family_finance.database import Ledger
+
+
+def source_key(
+    source_name: str,
+    assistant_id: int,
+    record_type: str,
+    record: dict[str, object],
+    occurrence: int,
+) -> str:
+    canonical = json.dumps(
+        {
+            "source": source_name,
+            "assistant_id": assistant_id,
+            "record_type": record_type,
+            "date": record["date"],
+            "kind": record.get("kind"),
+            "beneficiary": record.get("beneficiary"),
+            "amount": str(record["amount"]),
+            "note": record.get("note"),
+            "occurrence": occurrence,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def main() -> None:
+    payload = json.load(sys.stdin)
+    assistant_id = int(payload["assistant_id"])
+    source_name = str(payload["source_name"])
+    ledger = Ledger(load_settings().database_path)
+    user = ledger.get_user(assistant_id)
+    if not user or user.role != "assistant" or not user.active:
+        raise RuntimeError("The report owner is not an active assistant")
+
+    occurrences: defaultdict[str, int] = defaultdict(int)
+    imported_income = 0
+    imported_expenses = 0
+    skipped = 0
+
+    for record_type, records in (
+        ("cash_movement", payload.get("incomes", [])),
+        ("expense", payload.get("expenses", [])),
+    ):
+        for record in records:
+            fingerprint = json.dumps(
+                {
+                    "type": record_type,
+                    "date": record["date"],
+                    "kind": record.get("kind"),
+                    "beneficiary": record.get("beneficiary"),
+                    "amount": str(record["amount"]),
+                    "note": record.get("note"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            occurrence = occurrences[fingerprint]
+            occurrences[fingerprint] += 1
+            key = source_key(
+                source_name,
+                assistant_id,
+                record_type,
+                record,
+                occurrence,
+            )
+            if record_type == "cash_movement":
+                record_id = ledger.import_cash_movement(
+                    source_key=key,
+                    source_name=source_name,
+                    source_row=int(record["source_row"]),
+                    created_at=str(record["date"]),
+                    telegram_user_id=assistant_id,
+                    kind=str(record["kind"]),
+                    amount=Decimal(str(record["amount"])),
+                    note=str(record.get("note") or "") or None,
+                )
+                imported_income += int(record_id is not None)
+            else:
+                record_id = ledger.import_expense(
+                    source_key=key,
+                    source_name=source_name,
+                    source_row=int(record["source_row"]),
+                    created_at=str(record["date"]),
+                    telegram_user_id=assistant_id,
+                    beneficiary=str(record["beneficiary"]),
+                    amount=Decimal(str(record["amount"])),
+                    note=str(record.get("note") or "") or None,
+                )
+                imported_expenses += int(record_id is not None)
+            skipped += int(record_id is None)
+
+    print(
+        json.dumps(
+            {
+                "assistant": user.display_name,
+                "imported_income": imported_income,
+                "imported_expenses": imported_expenses,
+                "skipped_existing": skipped,
+                "balance": str(ledger.assistant_balance(assistant_id)),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

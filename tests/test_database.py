@@ -96,12 +96,8 @@ def test_persistent_selection_keyboard():
     keyboard = TelegramBot.selection_keyboard()
     labels = [button["text"] for row in keyboard["keyboard"] for button in row]
     assert labels == [
-        "Вика",
-        "Марик",
-        "Егор",
-        "Несколько детей",
-        "Автотранспорт",
-        "Личное",
+        "🧾 Новый чек",
+        "ℹ️ Помощь",
     ]
     assert keyboard["is_persistent"] is True
 
@@ -116,10 +112,25 @@ def test_owner_keyboard_has_private_cabinet_button():
         button["text"] for row in driver_keyboard["keyboard"] for button in row
     ]
 
-    assert "📊 Кабинет владельца" in owner_labels
-    assert "📊 Кабинет владельца" not in driver_labels
-    assert "💬 Спросить бухгалтера" in owner_labels
-    assert "💬 Спросить бухгалтера" not in driver_labels
+    assert owner_labels == ["🧾 Новый чек", "📊 Расходы", "💬 Вопрос"]
+    assert "📊 Расходы" not in driver_labels
+    assert "💬 Вопрос" not in driver_labels
+
+
+def test_new_receipt_choices_are_inline():
+    keyboard = TelegramBot.new_receipt_keyboard()
+    labels = [
+        button["text"] for row in keyboard["inline_keyboard"] for button in row
+    ]
+
+    assert labels == [
+        "Вика",
+        "Марик",
+        "Егор",
+        "Несколько детей",
+        "Автотранспорт",
+        "Личное",
+    ]
 
 
 def test_receipt_items_are_available_to_owner_questions(tmp_path):
@@ -304,4 +315,50 @@ def test_full_refund_removes_expense_from_report(tmp_path):
     assert expenses == []
     assert total == Decimal("0")
     assert count == 0
+
+
+def test_assistant_report_import_is_idempotent(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=444,
+        role="assistant",
+        display_name="Помощник",
+        beneficiary=None,
+    )
+
+    first_income = ledger.import_cash_movement(
+        source_key="income-1",
+        source_name="assistant-december-2026",
+        source_row=2,
+        created_at="2026-12-01T12:00:00+03:00",
+        telegram_user_id=444,
+        kind="opening_balance",
+        amount=Decimal("1000"),
+        note="остаток",
+    )
+    duplicate_income = ledger.import_cash_movement(
+        source_key="income-1",
+        source_name="assistant-december-2026",
+        source_row=2,
+        created_at="2026-12-01T12:00:00+03:00",
+        telegram_user_id=444,
+        kind="opening_balance",
+        amount=Decimal("1000"),
+        note="остаток",
+    )
+    expense = ledger.import_expense(
+        source_key="expense-1",
+        source_name="assistant-december-2026",
+        source_row=3,
+        created_at="2026-12-01T12:00:00+03:00",
+        telegram_user_id=444,
+        beneficiary="Семья",
+        amount=Decimal("250"),
+        note="покупка",
+    )
+
+    assert first_income is not None
+    assert duplicate_income is None
+    assert expense is not None
+    assert ledger.assistant_balance(444) == Decimal("750")
 

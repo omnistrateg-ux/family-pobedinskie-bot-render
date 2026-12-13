@@ -66,23 +66,23 @@ class TelegramBot:
 
     @staticmethod
     def selection_keyboard(owner: bool = False) -> dict[str, Any]:
-        rows = [
-            [{"text": "Вика"}, {"text": "Марик"}, {"text": "Егор"}],
-            [{"text": "Несколько детей"}],
-            [{"text": "Автотранспорт"}, {"text": "Личное"}],
-        ]
         if owner:
-            rows.extend(
-                [
-                    [{"text": "📊 Кабинет владельца"}],
-                    [{"text": "💬 Спросить бухгалтера"}],
-                ]
-            )
+            rows = [
+                [{"text": "🧾 Новый чек"}, {"text": "📊 Расходы"}],
+                [{"text": "💬 Вопрос"}],
+            ]
+            placeholder = "Выберите действие"
+        else:
+            rows = [
+                [{"text": "🧾 Новый чек"}],
+                [{"text": "ℹ️ Помощь"}],
+            ]
+            placeholder = "Нажмите «Новый чек»"
         return {
             "keyboard": rows,
             "resize_keyboard": True,
             "is_persistent": True,
-            "input_field_placeholder": "Выберите графу, затем отправьте чек",
+            "input_field_placeholder": placeholder,
         }
 
     @staticmethod
@@ -113,12 +113,36 @@ class TelegramBot:
     def owner_panel_keyboard() -> dict[str, Any]:
         return {
             "inline_keyboard": [
-                [{"text": "👥 По водителям", "callback_data": "owner:drivers"}],
-                [{"text": "👩‍💼 Личный помощник", "callback_data": "owner:assistants"}],
+                [{"text": "📊 Итог за месяц", "callback_data": "owner:report:all:month"}],
                 [{"text": "🧾 Последние чеки", "callback_data": "owner:report:all:30d"}],
-                [{"text": "📅 Выбрать период", "callback_data": "owner:period:all"}],
-                [{"text": "📊 Текущий месяц", "callback_data": "owner:report:all:month"}],
-                [{"text": "💬 Спросить бухгалтера", "callback_data": "owner:ask"}],
+                [{"text": "👤 По отправителю", "callback_data": "owner:drivers"}],
+                [{"text": "📅 Другой период", "callback_data": "owner:period:all"}],
+                [{"text": "👩‍💼 Личный помощник", "callback_data": "owner:assistants"}],
+            ]
+        }
+
+    @staticmethod
+    def new_receipt_keyboard() -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Вика", "callback_data": "choose:Вика"},
+                    {"text": "Марик", "callback_data": "choose:Марик"},
+                    {"text": "Егор", "callback_data": "choose:Егор"},
+                ],
+                [
+                    {
+                        "text": "Несколько детей",
+                        "callback_data": "choose:multiple",
+                    }
+                ],
+                [
+                    {
+                        "text": "Автотранспорт",
+                        "callback_data": "choose:Автотранспорт",
+                    },
+                    {"text": "Личное", "callback_data": "choose:Личное"},
+                ],
             ]
         }
 
@@ -304,8 +328,7 @@ class TelegramBot:
     async def send_owner_panel(self, chat_id: int) -> None:
         await self.send_message(
             chat_id,
-            "Кабинет владельца\n\n"
-            "Здесь видите водителей, их чеки, фотографии и итоговую сумму за нужный период.",
+            "📊 Расходы\n\nЧто хотите посмотреть?",
             self.owner_panel_keyboard(),
         )
 
@@ -340,6 +363,7 @@ class TelegramBot:
             chat_id,
             f"👩‍💼 {name}\n"
             f"Период: {label}\n\n"
+            f"Начальный остаток: {money(summary['opening'])}\n"
             f"Получила переводами: {money(summary['transfer'])}\n"
             f"Взяла из бухгалтерии: {money(summary['accounting'])}\n"
             f"Возвраты на карту: {money(summary['refund'])}\n"
@@ -790,9 +814,7 @@ class TelegramBot:
         if owner_id == user_id:
             await self.send_message(
                 chat_id,
-                "Семейный бухгалтер работает. Отправьте водителям обычную ссылку "
-                f"https://t.me/{self.username}. Они нажимают Start и отправляют чеки "
-                "с префиксом Вика, Егор или Марик.",
+                "Семейный бухгалтер работает. Нажмите «Новый чек», чтобы добавить расход.",
                 self.selection_keyboard(True),
             )
             return
@@ -832,8 +854,7 @@ class TelegramBot:
                 return
             await self.send_message(
                 chat_id,
-                "Вы подключены. Отправьте фотографию чека и подпишите её: "
-                "Вика, Егор, Марик или Автотранспорт.",
+                "Вы подключены. Нажмите «Новый чек», выберите графу и отправьте фото.",
                 self.selection_keyboard(),
             )
             return
@@ -848,9 +869,8 @@ class TelegramBot:
         )
         await self.send_message(
             chat_id,
-            "Готово, вы подключены. Отправляйте фото чека с префиксом "
-            "Вика, Егор, Марик или Автотранспорт — в подписи к фото "
-            "либо отдельным сообщением перед фото.",
+            "Готово, вы подключены. Нажмите «Новый чек», выберите графу "
+            "и отправьте фотографию.",
             self.selection_keyboard(),
         )
         await self.send_message(
@@ -881,8 +901,7 @@ class TelegramBot:
                 return
             await self.send_message(
                 chat_id,
-                "Отправьте фото чека и укажите один префикс: "
-                "Вика, Егор, Марик или Автотранспорт.",
+                "Нажмите «Новый чек», выберите графу и отправьте фотографию.",
                 self.selection_keyboard(),
             )
             return
@@ -893,7 +912,7 @@ class TelegramBot:
             "/drivers — список подключённых водителей\n"
             "/remove 123456789 — отключить водителя\n"
             "/expense 10890 Марик спорт Триал-Спорт — добавить расход вручную\n\n"
-            "Также можно просто отправить фотографию чека, затем выбрать, на кого записать расход.",
+            "Для обычного расхода нажмите «Новый чек».",
             self.selection_keyboard(True),
         )
 
@@ -1157,6 +1176,57 @@ class TelegramBot:
     async def handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data", ""))
         user_id = int(callback["from"]["id"])
+        if data.startswith("choose:"):
+            if not self.is_allowed(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Нет доступа",
+                    show_alert=True,
+                )
+                return
+            beneficiary = data.removeprefix("choose:")
+            chat_id = int(callback["message"]["chat"]["id"])
+            if beneficiary == "multiple":
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                )
+                await self.send_message(
+                    chat_id,
+                    "Каких детей отметить?",
+                    self.children_keyboard(),
+                )
+                return
+            if beneficiary not in {
+                "Вика",
+                "Марик",
+                "Егор",
+                "Автотранспорт",
+                "Личное",
+            }:
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Не удалось выбрать графу",
+                    show_alert=True,
+                )
+                return
+            self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.set_setting(
+                f"pending_beneficiary:{user_id}", beneficiary
+            )
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Выбрано: {beneficiary}",
+            )
+            await self.send_message(
+                chat_id,
+                f"Выбрано: {beneficiary}. Теперь отправьте фото чека.",
+                self.keyboard_for(user_id),
+            )
+            return
         if data.startswith("sender:reply:"):
             expense_id = int(data.removeprefix("sender:reply:"))
             expense = self.ledger.get_expense(expense_id)
@@ -1257,7 +1327,7 @@ class TelegramBot:
             if message:
                 await self.send_message(
                     int(message["chat"]["id"]),
-                    f"Принято: следующий чек будет отмечен — {label}.",
+                    f"Выбрано: {label}. Теперь отправьте фото чека.",
                     self.keyboard_for(user_id),
                 )
             return
@@ -1398,6 +1468,24 @@ class TelegramBot:
                 await self.send_owner_panel(chat_id)
             else:
                 await self.send_message(chat_id, "Кабинет доступен только владельцу.")
+        elif text.strip() == "🧾 Новый чек":
+            await self.send_message(
+                chat_id,
+                "Куда отнести чек?",
+                self.new_receipt_keyboard(),
+            )
+        elif text.strip() == "ℹ️ Помощь":
+            await self.handle_help(chat_id, user_id)
+        elif text.strip() == "📊 Расходы":
+            if self.is_owner(user_id):
+                await self.send_owner_panel(chat_id)
+        elif text.strip() == "💬 Вопрос":
+            if self.is_owner(user_id):
+                self.ledger.set_setting(f"pending_owner_question:{user_id}", "all")
+                await self.send_message(
+                    chat_id,
+                    "Напишите вопрос о чеках или расходах.",
+                )
         elif text.strip() == "💬 Спросить бухгалтера":
             if self.is_owner(user_id):
                 self.ledger.set_setting(f"pending_owner_question:{user_id}", "all")
