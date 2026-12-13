@@ -1,0 +1,251 @@
+from decimal import Decimal
+
+from family_finance.database import Ledger
+from family_finance.telegram_api import TelegramBot
+
+
+def test_add_expense_and_summary(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    expense_id = ledger.add_expense(
+        telegram_user_id=123,
+        beneficiary="Марик",
+        amount=Decimal("10890"),
+        merchant="Триал-Спорт",
+        category="спорт",
+        status="confirmed",
+    )
+
+    assert expense_id == 1
+    assert ledger.month_summary() == [("Марик", Decimal("10890"), 1)]
+
+
+def test_invite_is_single_use_and_assigns_driver(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.create_invite("secret-code", created_by=1)
+
+    assert ledger.redeem_invite(
+        "secret-code", telegram_user_id=222, display_name="Водитель Вики"
+    ) is True
+    assert ledger.redeem_invite(
+        "secret-code", telegram_user_id=333, display_name="Другой водитель"
+    ) is False
+
+    user = ledger.get_user(222)
+    assert user is not None
+    assert user.role == "driver"
+    assert user.beneficiary is None
+    assert user.active is True
+
+    assert ledger.deactivate_user(222) is True
+    assert ledger.get_user(222).active is False
+
+
+def test_assistant_invite_is_single_use_and_assigns_role(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.create_invite("assistant-secret", created_by=1, role="assistant")
+
+    assert ledger.redeem_invite(
+        "assistant-secret", telegram_user_id=444, display_name="Кристина"
+    ) is True
+    assert ledger.redeem_invite(
+        "assistant-secret", telegram_user_id=555, display_name="Другой пользователь"
+    ) is False
+
+    user = ledger.get_user(444)
+    assert user is not None
+    assert user.role == "assistant"
+
+
+def test_assistant_keyboard_has_separate_sections():
+    keyboard = TelegramBot.assistant_keyboard()
+    labels = [button["text"] for row in keyboard["keyboard"] for button in row]
+
+    assert labels[:6] == [
+        "Семья",
+        "Обучение",
+        "Дача",
+        "Красногорск",
+        "Офис",
+        "Сиделка",
+    ]
+    assert "Вика" not in labels
+    assert "↩️ Возврат на карту" in labels
+
+
+def test_beneficiary_is_read_from_photo_caption():
+    assert TelegramBot.extract_beneficiary("Чек — Марик") == "Марик"
+    assert TelegramBot.extract_beneficiary("для Вики") == "Вика"
+    assert TelegramBot.extract_beneficiary("Егор, чек за спорт") == "Егор"
+    assert TelegramBot.extract_beneficiary("без подписи") is None
+    assert TelegramBot.extract_beneficiary("Вика и Егор") is None
+    assert TelegramBot.extract_beneficiary("Автотранспорт — ТО") == "Автотранспорт"
+    assert TelegramBot.extract_beneficiary("машина, замена масла") == "Автотранспорт"
+
+
+def test_pending_beneficiary_can_be_consumed(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    key = "pending_beneficiary:222"
+    ledger.set_setting(key, "Егор")
+    assert ledger.get_setting(key) == "Егор"
+    ledger.delete_setting(key)
+    assert ledger.get_setting(key) is None
+
+
+def test_persistent_selection_keyboard():
+    keyboard = TelegramBot.selection_keyboard()
+    labels = [button["text"] for row in keyboard["keyboard"] for button in row]
+    assert labels == [
+        "Вика",
+        "Марик",
+        "Егор",
+        "Несколько детей",
+        "Автотранспорт",
+        "Личное",
+    ]
+    assert keyboard["is_persistent"] is True
+
+
+def test_owner_keyboard_has_private_cabinet_button():
+    owner_keyboard = TelegramBot.selection_keyboard(owner=True)
+    owner_labels = [
+        button["text"] for row in owner_keyboard["keyboard"] for button in row
+    ]
+    driver_keyboard = TelegramBot.selection_keyboard(owner=False)
+    driver_labels = [
+        button["text"] for row in driver_keyboard["keyboard"] for button in row
+    ]
+
+    assert "📊 Кабинет владельца" in owner_labels
+    assert "📊 Кабинет владельца" not in driver_labels
+
+
+def test_report_filters_driver_period_and_confirmed_receipts(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=222,
+        role="driver",
+        display_name="Александр",
+        beneficiary=None,
+    )
+    ledger.upsert_user(
+        telegram_user_id=333,
+        role="driver",
+        display_name="Роман",
+        beneficiary=None,
+    )
+    first = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Вика",
+        amount=Decimal("100.50"),
+        receipt_group="receipt-a",
+        status="confirmed",
+    )
+    second = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Марик",
+        amount=Decimal("200"),
+        receipt_group="receipt-b",
+        status="confirmed",
+    )
+    ledger.add_expense(
+        telegram_user_id=333,
+        beneficiary="Егор",
+        amount=Decimal("999"),
+        receipt_group="receipt-c",
+        status="confirmed",
+    )
+    ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Егор",
+        amount=Decimal("777"),
+        receipt_group="receipt-d",
+        status="rejected",
+    )
+    with ledger.connect() as connection:
+        connection.execute(
+            "UPDATE expenses SET created_at = '2026-12-10T12:00:00+03:00' "
+            "WHERE id IN (?, ?)",
+            (first, second),
+        )
+
+    expenses, total, count = ledger.report(
+        start_iso="2026-12-01T00:00:00+03:00",
+        end_iso="2027-01-01T00:00:00+03:00",
+        telegram_user_id=222,
+    )
+
+    assert [expense.id for expense in expenses] == [second, first]
+    assert total == Decimal("300.50")
+    assert count == 2
+
+
+def test_assistant_balance_and_partial_refund(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=444,
+        role="assistant",
+        display_name="Помощник",
+        beneficiary=None,
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="transfer",
+        amount=Decimal("10000"),
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="accounting",
+        amount=Decimal("5000"),
+    )
+    expense_id = ledger.add_expense(
+        telegram_user_id=444,
+        beneficiary="Вика",
+        amount=Decimal("3000"),
+        status="confirmed",
+    )
+
+    assert ledger.assistant_balance(444) == Decimal("12000")
+
+    ledger.add_refund(
+        telegram_user_id=444,
+        expense_id=expense_id,
+        amount=Decimal("1000"),
+    )
+    expense = ledger.get_expense(expense_id)
+
+    assert expense is not None
+    assert expense.refunded == Decimal("1000")
+    assert expense.net_amount == Decimal("2000")
+    assert ledger.assistant_balance(444) == Decimal("13000")
+
+
+def test_full_refund_removes_expense_from_report(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=444,
+        role="assistant",
+        display_name="Помощник",
+        beneficiary=None,
+    )
+    expense_id = ledger.add_expense(
+        telegram_user_id=444,
+        beneficiary="Личное",
+        amount=Decimal("2500"),
+        status="confirmed",
+    )
+    ledger.add_refund(
+        telegram_user_id=444,
+        expense_id=expense_id,
+        amount=Decimal("2500"),
+    )
+
+    expenses, total, count = ledger.report(
+        start_iso="2000-01-01T00:00:00+03:00",
+        end_iso="2100-01-01T00:00:00+03:00",
+        telegram_user_id=444,
+    )
+
+    assert expenses == []
+    assert total == Decimal("0")
+    assert count == 0
+

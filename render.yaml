@@ -1,0 +1,26 @@
+services:
+  - type: worker
+    name: family-pobedinskie-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_TELEGRAM_ID
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-5.4-mini
+      - key: DATABASE_PATH
+        value: /var/data/family_finance.sqlite3
+      - key: RECEIPTS_DIR
+        value: /var/data/receipts
+    disk:
+      name: family-finance-data
+      mountPath: /var/data
+      sizeGB: 1

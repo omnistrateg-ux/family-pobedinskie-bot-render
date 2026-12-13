@@ -1,0 +1,1245 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .config import Settings
+from .database import Expense, Ledger
+from .local_receipts import recognize_receipt_locally
+from .openai_receipts import recognize_receipt
+
+
+LOGGER = logging.getLogger(__name__)
+BENEFICIARIES = ("Вика", "Егор", "Марик", "Личное", "Общее", "Автотранспорт")
+ASSISTANT_CATEGORIES = (
+    "Семья",
+    "Обучение",
+    "Дача",
+    "Красногорск",
+    "Офис",
+    "Сиделка",
+)
+
+
+class TelegramBot:
+    def __init__(self, settings: Settings, ledger: Ledger):
+        self.settings = settings
+        self.ledger = ledger
+        self.base_url = f"https://api.telegram.org/bot{settings.telegram_bot_token}"
+        self.file_url = f"https://api.telegram.org/file/bot{settings.telegram_bot_token}"
+        self.client = httpx.AsyncClient(timeout=60)
+        self.offset = 0
+        self.username = ""
+
+    async def close(self) -> None:
+        await self.client.aclose()
+
+    async def api(self, method: str, **payload: Any) -> dict[str, Any]:
+        response = await self.client.post(f"{self.base_url}/{method}", json=payload)
+        response.raise_for_status()
+        body = response.json()
+        if not body.get("ok"):
+            raise RuntimeError(f"Telegram API error in {method}: {body.get('description')}")
+        return body["result"]
+
+    def owner_id(self) -> int | None:
+        if self.settings.admin_telegram_id:
+            return self.settings.admin_telegram_id
+        stored = self.ledger.get_setting("owner_telegram_id")
+        return int(stored) if stored else None
+
+    def is_allowed(self, user_id: int) -> bool:
+        if self.owner_id() == user_id:
+            return True
+        user = self.ledger.get_user(user_id)
+        return bool(user and user.active)
+
+    def is_owner(self, user_id: int) -> bool:
+        return self.owner_id() == user_id
+
+    @staticmethod
+    def selection_keyboard(owner: bool = False) -> dict[str, Any]:
+        rows = [
+                [{"text": "Вика"}, {"text": "Марик"}, {"text": "Егор"}],
+                [{"text": "Несколько детей"}],
+                [{"text": "Автотранспорт"}, {"text": "Личное"}],
+            ]
+        if owner:
+            rows.append([{"text": "📊 Кабинет владельца"}])
+        return {
+            "keyboard": rows,
+            "resize_keyboard": True,
+            "is_persistent": True,
+            "input_field_placeholder": "Выберите графу, затем отправьте чек",
+        }
+
+    @staticmethod
+    def assistant_keyboard() -> dict[str, Any]:
+        return {
+            "keyboard": [
+                [{"text": "Семья"}, {"text": "Обучение"}],
+                [{"text": "Дача"}, {"text": "Красногорск"}],
+                [{"text": "Офис"}, {"text": "Сиделка"}],
+                [{"text": "💳 Получила перевод"}],
+                [{"text": "🏢 Взяла из бухгалтерии"}],
+                [{"text": "↩️ Возврат на карту"}, {"text": "💰 Мой остаток"}],
+            ],
+            "resize_keyboard": True,
+            "is_persistent": True,
+            "input_field_placeholder": "Выберите операцию",
+        }
+
+    def keyboard_for(self, user_id: int) -> dict[str, Any]:
+        if self.is_owner(user_id):
+            return self.selection_keyboard(True)
+        user = self.ledger.get_user(user_id)
+        if user and user.role == "assistant":
+            return self.assistant_keyboard()
+        return self.selection_keyboard()
+
+    @staticmethod
+    def owner_panel_keyboard() -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [{"text": "👥 По водителям", "callback_data": "owner:drivers"}],
+                [{"text": "👩‍💼 Личный помощник", "callback_data": "owner:assistants"}],
+                [{"text": "🧾 Последние чеки", "callback_data": "owner:report:all:30d"}],
+                [{"text": "📅 Выбрать период", "callback_data": "owner:period:all"}],
+                [{"text": "📊 Текущий месяц", "callback_data": "owner:report:all:month"}],
+            ]
+        }
+
+    @staticmethod
+    def period_keyboard(target: str) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Сегодня", "callback_data": f"owner:report:{target}:today"},
+                    {"text": "7 дней", "callback_data": f"owner:report:{target}:7d"},
+                ],
+                [
+                    {"text": "Текущий месяц", "callback_data": f"owner:report:{target}:month"},
+                    {"text": "30 дней", "callback_data": f"owner:report:{target}:30d"},
+                ],
+                [{"text": "Свой период", "callback_data": f"owner:custom:{target}"}],
+                [{"text": "⬅️ Кабинет", "callback_data": "owner:panel"}],
+            ]
+        }
+
+    @staticmethod
+    def children_keyboard() -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Вика + Егор", "callback_data": "children:Вика|Егор"},
+                    {"text": "Вика + Марик", "callback_data": "children:Вика|Марик"},
+                ],
+                [
+                    {"text": "Егор + Марик", "callback_data": "children:Егор|Марик"},
+                    {
+                        "text": "Все трое",
+                        "callback_data": "children:Вика|Егор|Марик",
+                    },
+                ],
+            ]
+        }
+
+    @staticmethod
+    def extract_beneficiary(caption: str) -> str | None:
+        normalized = caption.lower().replace("ё", "е")
+        aliases = {
+            "Вика": (r"\bвика\b", r"\bвики\b", r"\bвике\b"),
+            "Егор": (r"\bегор\b", r"\bегора\b", r"\bегору\b"),
+            "Марик": (r"\bмарик\b", r"\bмарика\b", r"\bмарику\b"),
+            "Личное": (r"\bличное\b", r"\bличный\b", r"\bмое\b"),
+            "Общее": (r"\bобщее\b", r"\bобщий\b", r"\bсемья\b"),
+            "Автотранспорт": (r"\bавтотранспорт\b", r"\bавто\b", r"\bмашина\b"),
+        }
+        matches = [
+            beneficiary
+            for beneficiary, patterns in aliases.items()
+            if any(re.search(pattern, normalized) for pattern in patterns)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def extract_children(caption: str) -> list[str]:
+        normalized = caption.lower().replace("ё", "е")
+        aliases = {
+            "Вика": (r"\bвика\b", r"\bвики\b", r"\bвике\b"),
+            "Егор": (r"\bегор\b", r"\bегора\b", r"\bегору\b"),
+            "Марик": (r"\bмарик\b", r"\bмарика\b", r"\bмарику\b"),
+        }
+        return [
+            child
+            for child, patterns in aliases.items()
+            if any(re.search(pattern, normalized) for pattern in patterns)
+        ]
+
+    @staticmethod
+    def display_name(message: dict[str, Any]) -> str:
+        sender = message.get("from", {})
+        name = " ".join(
+            part for part in (sender.get("first_name"), sender.get("last_name")) if part
+        ).strip()
+        return name or sender.get("username") or str(sender.get("id", "Водитель"))
+
+    async def send_message(
+        self, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None
+    ) -> None:
+        payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        await self.api("sendMessage", **payload)
+
+    async def send_photo(self, chat_id: int, file_id: str, caption: str) -> None:
+        await self.api(
+            "sendPhoto",
+            chat_id=chat_id,
+            photo=file_id,
+            caption=caption[:1024],
+        )
+
+    async def send_local_photo(self, chat_id: int, path: Path, caption: str) -> None:
+        with path.open("rb") as handle:
+            response = await self.client.post(
+                f"{self.base_url}/sendPhoto",
+                data={"chat_id": str(chat_id), "caption": caption[:1024]},
+                files={"photo": (path.name, handle, "image/jpeg")},
+            )
+        response.raise_for_status()
+        body = response.json()
+        if not body.get("ok"):
+            raise RuntimeError(
+                f"Telegram API error in sendPhoto: {body.get('description')}"
+            )
+
+    def owner_driver_keyboard(self) -> dict[str, Any]:
+        drivers = [
+            user
+            for user in self.ledger.list_active_users()
+            if user.role == "driver"
+        ]
+        rows = [
+            [
+                {
+                    "text": user.display_name,
+                    "callback_data": f"owner:driver:{user.telegram_user_id}",
+                }
+            ]
+            for user in drivers
+        ]
+        rows.extend(
+            [
+                [{"text": "Все водители", "callback_data": "owner:driver:all"}],
+                [{"text": "⬅️ Кабинет", "callback_data": "owner:panel"}],
+            ]
+        )
+        return {"inline_keyboard": rows}
+
+    @staticmethod
+    def period_bounds(code: str) -> tuple[datetime, datetime, str]:
+        now = datetime.now().astimezone()
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = today + timedelta(days=1)
+        if code == "today":
+            return today, end, today.strftime("%d.%m.%Y")
+        if code == "7d":
+            start = today - timedelta(days=6)
+            return start, end, f"{start:%d.%m.%Y}–{today:%d.%m.%Y}"
+        if code == "month":
+            start = today.replace(day=1)
+            return start, end, f"{start:%d.%m.%Y}–{today:%d.%m.%Y}"
+        if code == "30d":
+            start = today - timedelta(days=29)
+            return start, end, f"{start:%d.%m.%Y}–{today:%d.%m.%Y}"
+        raise ValueError(f"Unknown period: {code}")
+
+    def owner_target_name(self, target: str) -> str:
+        if target == "all":
+            return "Все водители"
+        user = self.ledger.get_user(int(target))
+        return user.display_name if user else f"ID {target}"
+
+    async def send_owner_panel(self, chat_id: int) -> None:
+        await self.send_message(
+            chat_id,
+            "Кабинет владельца\n\n"
+            "Здесь видите водителей, их чеки, фотографии и итоговую сумму за нужный период.",
+            self.owner_panel_keyboard(),
+        )
+
+    def owner_assistant_keyboard(self) -> dict[str, Any]:
+        assistants = [
+            user for user in self.ledger.list_active_users() if user.role == "assistant"
+        ]
+        rows = [
+            [
+                {
+                    "text": user.display_name,
+                    "callback_data": f"owner:assistant:{user.telegram_user_id}",
+                }
+            ]
+            for user in assistants
+        ]
+        rows.append([{"text": "⬅️ Кабинет", "callback_data": "owner:panel"}])
+        return {"inline_keyboard": rows}
+
+    async def send_owner_assistant_report(
+        self, chat_id: int, assistant_id: int, period: str = "month"
+    ) -> None:
+        start, end, label = self.period_bounds(period)
+        summary = self.ledger.assistant_summary(
+            assistant_id,
+            start.isoformat(timespec="seconds"),
+            end.isoformat(timespec="seconds"),
+        )
+        name = self.owner_target_name(str(assistant_id))
+        money = lambda value: f"{value:,.2f} ₽".replace(",", " ")
+        await self.send_message(
+            chat_id,
+            f"👩‍💼 {name}\n"
+            f"Период: {label}\n\n"
+            f"Получила переводами: {money(summary['transfer'])}\n"
+            f"Взяла из бухгалтерии: {money(summary['accounting'])}\n"
+            f"Возвраты на карту: {money(summary['refund'])}\n"
+            f"Фактически потрачено: {money(summary['spent'])}\n"
+            f"Чеков: {summary['count']}\n\n"
+            f"Текущий остаток: {money(summary['balance'])}",
+            {
+                "inline_keyboard": [
+                    [
+                        {"text": "Сегодня", "callback_data": f"owner:assistant_report:{assistant_id}:today"},
+                        {"text": "7 дней", "callback_data": f"owner:assistant_report:{assistant_id}:7d"},
+                    ],
+                    [
+                        {"text": "Месяц", "callback_data": f"owner:assistant_report:{assistant_id}:month"},
+                        {"text": "30 дней", "callback_data": f"owner:assistant_report:{assistant_id}:30d"},
+                    ],
+                    [{"text": "🧾 Чеки", "callback_data": f"owner:driver:{assistant_id}"}],
+                    [{"text": "⬅️ Кабинет", "callback_data": "owner:panel"}],
+                ]
+            },
+        )
+
+    @staticmethod
+    def parse_amount(text: str) -> Decimal | None:
+        normalized = text.strip().replace(" ", "").replace(",", ".")
+        normalized = re.sub(r"[^0-9.]", "", normalized)
+        try:
+            amount = Decimal(normalized)
+        except InvalidOperation:
+            return None
+        return amount if amount > 0 else None
+
+    async def record_assistant_movement(
+        self, chat_id: int, user_id: int, kind: str, amount: Decimal
+    ) -> None:
+        movement_id = self.ledger.add_cash_movement(
+            telegram_user_id=user_id,
+            kind=kind,
+            amount=amount,
+        )
+        label = "Получила перевод" if kind == "transfer" else "Взяла из бухгалтерии"
+        balance = self.ledger.assistant_balance(user_id)
+        await self.send_message(
+            chat_id,
+            f"✅ Записано: {label.lower()} — {amount:,.2f} ₽.\n"
+            f"Текущий остаток: {balance:,.2f} ₽".replace(",", " "),
+            self.assistant_keyboard(),
+        )
+        owner_id = self.owner_id()
+        user = self.ledger.get_user(user_id)
+        if owner_id:
+            await self.send_message(
+                owner_id,
+                f"👩‍💼 {user.display_name if user else user_id}\n"
+                f"{label}: {amount:,.2f} ₽\n"
+                f"Операция №{movement_id}. Остаток: {balance:,.2f} ₽".replace(",", " "),
+            )
+
+    async def record_assistant_refund(
+        self, chat_id: int, user_id: int, expense_id: int, amount: Decimal
+    ) -> None:
+        expense = self.ledger.get_expense(expense_id)
+        movement_id = self.ledger.add_refund(
+            telegram_user_id=user_id,
+            expense_id=expense_id,
+            amount=amount,
+        )
+        updated = self.ledger.get_expense(expense_id)
+        balance = self.ledger.assistant_balance(user_id)
+        remaining = updated.net_amount if updated else Decimal("0")
+        await self.send_message(
+            chat_id,
+            f"✅ Возврат {amount:,.2f} ₽ записан к чеку №{expense_id}.\n"
+            f"Остаток расхода по чеку: {remaining:,.2f} ₽.\n"
+            f"Текущий остаток на карте: {balance:,.2f} ₽".replace(",", " "),
+            self.assistant_keyboard(),
+        )
+        owner_id = self.owner_id()
+        user = self.ledger.get_user(user_id)
+        if owner_id:
+            await self.send_message(
+                owner_id,
+                f"↩️ Возврат на карту помощника\n"
+                f"Помощник: {user.display_name if user else user_id}\n"
+                f"Исходный чек: №{expense_id} · {expense.beneficiary if expense else ''}\n"
+                f"Возвращено: {amount:,.2f} ₽\n"
+                f"Осталось расходом: {remaining:,.2f} ₽\n"
+                f"Операция №{movement_id}.".replace(",", " "),
+            )
+
+    async def send_owner_report(
+        self,
+        chat_id: int,
+        target: str,
+        start: datetime,
+        end: datetime,
+        period_label: str,
+    ) -> None:
+        driver_id = None if target == "all" else int(target)
+        expenses, total, count = self.ledger.report(
+            start_iso=start.isoformat(timespec="seconds"),
+            end_iso=end.isoformat(timespec="seconds"),
+            telegram_user_id=driver_id,
+            drivers_only=target == "all",
+            limit=20,
+        )
+        driver_name = self.owner_target_name(target)
+        lines = [
+            f"📊 {driver_name}",
+            f"Период: {period_label}",
+            f"Чеков: {count}",
+            f"Итого: {total:,.2f} ₽".replace(",", " "),
+        ]
+        if expenses:
+            lines.append("\nПоследние чеки:")
+            for expense in expenses:
+                created = datetime.fromisoformat(expense.created_at)
+                amount = (
+                    f"{expense.amount:,.2f} ₽".replace(",", " ")
+                    if expense.amount is not None
+                    else "сумма не указана"
+                )
+                sender = self.owner_target_name(str(expense.telegram_user_id))
+                sender_prefix = f"{sender} · " if target == "all" else ""
+                lines.append(
+                    f"#{expense.id} · {created:%d.%m %H:%M} · {sender_prefix}"
+                    f"{expense.beneficiary} · {amount} · "
+                    f"{expense.note or expense.merchant or 'без описания'}"
+                )
+        else:
+            lines.append("\nЗа этот период подтверждённых чеков нет.")
+
+        receipt_rows = [
+            [
+                {
+                    "text": f"🧾 Открыть чек №{expense.id}",
+                    "callback_data": f"owner:receipt:{expense.id}",
+                }
+            ]
+            for expense in expenses[:10]
+        ]
+        receipt_rows.extend(
+            [
+                [
+                    {
+                        "text": "📅 Другой период",
+                        "callback_data": f"owner:period:{target}",
+                    }
+                ],
+                [{"text": "⬅️ Кабинет", "callback_data": "owner:panel"}],
+            ]
+        )
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            {"inline_keyboard": receipt_rows},
+        )
+
+    async def send_owner_receipt(self, chat_id: int, expense_id: int) -> None:
+        expense = self.ledger.get_expense(expense_id)
+        if not expense:
+            await self.send_message(chat_id, "Чек не найден.")
+            return
+        created = datetime.fromisoformat(expense.created_at)
+        amount = (
+            f"{expense.amount:,.2f} ₽".replace(",", " ")
+            if expense.amount is not None
+            else "не распознана"
+        )
+        caption = (
+            f"Чек №{expense.id}\n"
+            f"Дата: {created:%d.%m.%Y %H:%M}\n"
+            f"Отправитель: {self.owner_target_name(str(expense.telegram_user_id))}\n"
+            f"Графа: {expense.beneficiary}\n"
+            f"Сумма: {amount}\n"
+            f"Магазин: {expense.merchant or 'не распознан'}\n"
+            f"Категория: {expense.category or 'не определена'}"
+        )
+        if expense.note:
+            caption += f"\nОписание: {expense.note}"
+        path = Path(expense.receipt_path) if expense.receipt_path else None
+        if path and path.is_file():
+            await self.send_local_photo(chat_id, path, caption)
+        else:
+            await self.send_message(chat_id, caption + "\n\nФотография не сохранилась.")
+
+    async def handle_owner_callback(self, callback: dict[str, Any]) -> None:
+        data = str(callback.get("data", ""))
+        chat_id = int(callback.get("message", {}).get("chat", {}).get("id", self.owner_id()))
+        await self.api("answerCallbackQuery", callback_query_id=callback["id"])
+        if data == "owner:panel":
+            await self.send_owner_panel(chat_id)
+            return
+        if data == "owner:drivers":
+            await self.send_message(
+                chat_id,
+                "Выберите водителя:",
+                self.owner_driver_keyboard(),
+            )
+            return
+        if data == "owner:assistants":
+            assistants = [
+                user for user in self.ledger.list_active_users() if user.role == "assistant"
+            ]
+            if not assistants:
+                await self.send_message(
+                    chat_id,
+                    "Личный помощник пока не подключён. После её запуска бота назначьте ей эту роль.",
+                    self.owner_assistant_keyboard(),
+                )
+            else:
+                await self.send_message(
+                    chat_id, "Выберите помощника:", self.owner_assistant_keyboard()
+                )
+            return
+        if data.startswith("owner:assistant_report:"):
+            _, _, assistant_id, period = data.split(":", 3)
+            await self.send_owner_assistant_report(chat_id, int(assistant_id), period)
+            return
+        if data.startswith("owner:assistant:"):
+            assistant_id = int(data.removeprefix("owner:assistant:"))
+            await self.send_owner_assistant_report(chat_id, assistant_id)
+            return
+        if data.startswith("owner:make_assistant:"):
+            assistant_id = int(data.removeprefix("owner:make_assistant:"))
+            if self.ledger.set_user_role(assistant_id, "assistant"):
+                user = self.ledger.get_user(assistant_id)
+                await self.send_message(
+                    chat_id,
+                    f"{user.display_name if user else assistant_id} назначена личным помощником.",
+                )
+                await self.send_message(
+                    assistant_id,
+                    "Вы подключены как личный помощник. Здесь фиксируются расходы, "
+                    "полученные деньги и возвраты на карту.",
+                    self.assistant_keyboard(),
+                )
+            return
+        if data.startswith("owner:driver:"):
+            target = data.removeprefix("owner:driver:")
+            start, end, label = self.period_bounds("month")
+            await self.send_owner_report(chat_id, target, start, end, label)
+            return
+        if data.startswith("owner:period:"):
+            target = data.removeprefix("owner:period:")
+            await self.send_message(
+                chat_id,
+                f"Период для: {self.owner_target_name(target)}",
+                self.period_keyboard(target),
+            )
+            return
+        if data.startswith("owner:report:"):
+            _, _, target, period = data.split(":", 3)
+            start, end, label = self.period_bounds(period)
+            await self.send_owner_report(chat_id, target, start, end, label)
+            return
+        if data.startswith("owner:custom:"):
+            target = data.removeprefix("owner:custom:")
+            self.ledger.set_setting(f"owner_custom_target:{self.owner_id()}", target)
+            await self.send_message(
+                chat_id,
+                "Введите начальную и конечную дату одним сообщением.\n"
+                "Пример: 01.12.2026–13.12.2026",
+            )
+            return
+        if data.startswith("owner:receipt:"):
+            await self.send_owner_receipt(
+                chat_id, int(data.removeprefix("owner:receipt:"))
+            )
+
+    async def handle_custom_period(
+        self, chat_id: int, user_id: int, text: str, target: str
+    ) -> bool:
+        match = re.fullmatch(
+            r"\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*[–—-]\s*"
+            r"(\d{1,2}\.\d{1,2}\.\d{4})\s*",
+            text,
+        )
+        if not match:
+            await self.send_message(
+                chat_id,
+                "Не понял даты. Напишите так: 01.12.2026–13.12.2026",
+            )
+            return True
+        try:
+            start = datetime.strptime(match.group(1), "%d.%m.%Y").astimezone()
+            last_day = datetime.strptime(match.group(2), "%d.%m.%Y").astimezone()
+        except ValueError:
+            await self.send_message(chat_id, "Такой даты не существует. Проверьте числа.")
+            return True
+        if start > last_day:
+            await self.send_message(chat_id, "Начальная дата должна быть раньше конечной.")
+            return True
+        self.ledger.delete_setting(f"owner_custom_target:{user_id}")
+        await self.send_owner_report(
+            chat_id,
+            target,
+            start,
+            last_day + timedelta(days=1),
+            f"{start:%d.%m.%Y}–{last_day:%d.%m.%Y}",
+        )
+        return True
+
+    async def handle_start(self, message: dict[str, Any]) -> None:
+        chat_id = int(message["chat"]["id"])
+        user_id = int(message["from"]["id"])
+        start_parts = str(message.get("text", "")).split(maxsplit=1)
+        payload = start_parts[1].strip() if len(start_parts) > 1 else ""
+        owner_id = self.owner_id()
+        if owner_id is None:
+            self.ledger.set_setting("owner_telegram_id", str(user_id))
+            await self.send_message(
+                chat_id,
+                "Готово: вы назначены владельцем семейной бухгалтерии. "
+                "Теперь отправьте фото чека или команду /help.",
+                self.selection_keyboard(True),
+            )
+            LOGGER.info("Owner registered: Telegram user %s", user_id)
+            return
+        if owner_id == user_id:
+            await self.send_message(
+                chat_id,
+                "Семейный бухгалтер работает. Отправьте водителям обычную ссылку "
+                f"https://t.me/{self.username}. Они нажимают Start и отправляют чеки "
+                "с префиксом Вика, Егор или Марик.",
+                self.selection_keyboard(True),
+            )
+            return
+        if payload.startswith("assistant_"):
+            connected = self.ledger.redeem_invite(
+                payload,
+                telegram_user_id=user_id,
+                display_name=self.display_name(message),
+            )
+            if not connected:
+                await self.send_message(
+                    chat_id,
+                    "Эта ссылка приглашения уже использована или недействительна. "
+                    "Попросите владельца прислать новую.",
+                )
+                return
+            await self.send_message(
+                chat_id,
+                "Вы подключены как личный помощник. Здесь фиксируются расходы, "
+                "полученные деньги и возвраты на карту.",
+                self.assistant_keyboard(),
+            )
+            await self.send_message(
+                owner_id,
+                f"Личный помощник подключён: {self.display_name(message)}.",
+            )
+            return
+        existing = self.ledger.get_user(user_id)
+        if existing and existing.active:
+            if existing.role == "assistant":
+                await self.send_message(
+                    chat_id,
+                    "Вы подключены как личный помощник. Фиксируйте расходы, "
+                    "полученные деньги и возвраты на карту.",
+                    self.assistant_keyboard(),
+                )
+                return
+            await self.send_message(
+                chat_id,
+                "Вы подключены. Отправьте фотографию чека и подпишите её: "
+                "Вика, Егор, Марик или Автотранспорт.",
+                self.selection_keyboard(),
+            )
+            return
+        if existing and not existing.active:
+            await self.send_message(chat_id, "Ваш доступ отключён владельцем.")
+            return
+        self.ledger.upsert_user(
+            telegram_user_id=user_id,
+            role="driver",
+            display_name=self.display_name(message),
+            beneficiary=None,
+        )
+        await self.send_message(
+            chat_id,
+            "Готово, вы подключены. Отправляйте фото чека с префиксом "
+            "Вика, Егор, Марик или Автотранспорт — в подписи к фото "
+            "либо отдельным сообщением перед фото.",
+            self.selection_keyboard(),
+        )
+        await self.send_message(
+            owner_id,
+            f"Подключён водитель: {self.display_name(message)}.",
+            {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "👩‍💼 Это личный помощник",
+                            "callback_data": f"owner:make_assistant:{user_id}",
+                        }
+                    ]
+                ]
+            },
+        )
+
+    async def handle_help(self, chat_id: int, user_id: int) -> None:
+        if not self.is_owner(user_id):
+            user = self.ledger.get_user(user_id)
+            if user and user.role == "assistant":
+                await self.send_message(
+                    chat_id,
+                    "Выберите назначение и отправьте чек. Отдельными кнопками "
+                    "фиксируются переводы, деньги из бухгалтерии и возвраты на карту.",
+                    self.assistant_keyboard(),
+                )
+                return
+            await self.send_message(
+                chat_id,
+                "Отправьте фото чека и укажите один префикс: "
+                "Вика, Егор, Марик или Автотранспорт.",
+                self.selection_keyboard(),
+            )
+            return
+        await self.send_message(
+            chat_id,
+            "Команды:\n"
+            "/summary — итоги текущего месяца\n"
+            "/drivers — список подключённых водителей\n"
+            "/remove 123456789 — отключить водителя\n"
+            "/expense 10890 Марик спорт Триал-Спорт — добавить расход вручную\n\n"
+            "Также можно просто отправить фотографию чека, затем выбрать, на кого записать расход.",
+            self.selection_keyboard(True),
+        )
+
+    async def handle_drivers(self, chat_id: int, user_id: int) -> None:
+        if not self.is_owner(user_id):
+            await self.send_message(chat_id, "Команда доступна только владельцу.")
+            return
+        users = [user for user in self.ledger.list_active_users() if user.role == "driver"]
+        if not users:
+            await self.send_message(chat_id, "Водители пока не подключены.")
+            return
+        lines = ["Подключённые водители:"]
+        lines.extend(
+            f"{user.display_name} · ID {user.telegram_user_id}"
+            for user in users
+        )
+        await self.send_message(chat_id, "\n".join(lines))
+
+    async def handle_remove(self, message: dict[str, Any]) -> None:
+        chat_id = int(message["chat"]["id"])
+        user_id = int(message["from"]["id"])
+        if not self.is_owner(user_id):
+            await self.send_message(chat_id, "Команда доступна только владельцу.")
+            return
+        parts = str(message.get("text", "")).split(maxsplit=1)
+        if len(parts) != 2 or not parts[1].strip().isdigit():
+            await self.send_message(chat_id, "Формат: /remove 123456789")
+            return
+        removed = self.ledger.deactivate_user(int(parts[1].strip()))
+        await self.send_message(chat_id, "Водитель отключён." if removed else "Такой водитель не найден.")
+
+    async def handle_summary(self, chat_id: int) -> None:
+        rows = self.ledger.month_summary()
+        if not rows:
+            await self.send_message(chat_id, "В текущем месяце расходов пока нет.")
+            return
+        lines = ["Расходы за текущий месяц:"]
+        grand_total = Decimal("0")
+        for beneficiary, total, count in rows:
+            grand_total += total
+            lines.append(f"{beneficiary}: {total:,.2f} ₽ · {count} чек(а)")
+        lines.append(f"\nИтого: {grand_total:,.2f} ₽")
+        await self.send_message(chat_id, "\n".join(lines).replace(",", " "))
+
+    async def handle_manual_expense(self, message: dict[str, Any]) -> None:
+        chat_id = int(message["chat"]["id"])
+        user_id = int(message["from"]["id"])
+        parts = str(message.get("text", "")).split(maxsplit=4)
+        if len(parts) < 3:
+            await self.send_message(
+                chat_id, "Формат: /expense 10890 Марик спорт Триал-Спорт"
+            )
+            return
+        try:
+            amount = Decimal(parts[1].replace(",", "."))
+        except InvalidOperation:
+            await self.send_message(chat_id, "Не удалось понять сумму.")
+            return
+        beneficiary = parts[2].capitalize()
+        if beneficiary not in BENEFICIARIES:
+            await self.send_message(
+                chat_id,
+                "Получатель: Вика, Егор, Марик, Личное, Общее или Автотранспорт.",
+            )
+            return
+        category = parts[3] if len(parts) >= 4 else None
+        merchant = parts[4] if len(parts) >= 5 else None
+        expense_id = self.ledger.add_expense(
+            telegram_user_id=user_id,
+            beneficiary=beneficiary,
+            amount=amount,
+            merchant=merchant,
+            category=category,
+            status="confirmed",
+        )
+        await self.send_message(
+            chat_id, f"Расход №{expense_id} записан: {amount:.2f} ₽ · {beneficiary}."
+        )
+
+    def beneficiary_keyboard(self, expense_id: int) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": beneficiary,
+                        "callback_data": f"beneficiary:{expense_id}:{beneficiary}",
+                    }
+                    for beneficiary in BENEFICIARIES[:3]
+                ],
+                [
+                    {
+                        "text": beneficiary,
+                        "callback_data": f"beneficiary:{expense_id}:{beneficiary}",
+                    }
+                    for beneficiary in BENEFICIARIES[3:]
+                ],
+            ]
+        }
+
+    def refund_expense_keyboard(self, user_id: int) -> dict[str, Any]:
+        rows = []
+        for expense in self.ledger.recent_expenses(user_id):
+            amount = expense.net_amount or Decimal("0")
+            rows.append(
+                [
+                    {
+                        "text": (
+                            f"Чек №{expense.id} · {expense.beneficiary} · "
+                            f"{amount:,.2f} ₽"
+                        ).replace(",", " "),
+                        "callback_data": f"refund:{expense.id}",
+                    }
+                ]
+            )
+        return {"inline_keyboard": rows}
+
+    async def handle_photo(self, message: dict[str, Any]) -> None:
+        chat_id = int(message["chat"]["id"])
+        user_id = int(message["from"]["id"])
+        photo = message["photo"][-1]
+        file_info = await self.api("getFile", file_id=photo["file_id"])
+        telegram_path = str(file_info["file_path"])
+        suffix = Path(telegram_path).suffix or ".jpg"
+        self.settings.receipts_dir.mkdir(parents=True, exist_ok=True)
+        local_path = self.settings.receipts_dir / f"{message['message_id']}_{user_id}{suffix}"
+        download = await self.client.get(f"{self.file_url}/{telegram_path}")
+        download.raise_for_status()
+        local_path.write_bytes(download.content)
+
+        amount = None
+        merchant = None
+        category = None
+        recognition_note = ""
+        if self.settings.openai_api_key:
+            try:
+                receipt = await recognize_receipt(
+                    local_path,
+                    api_key=self.settings.openai_api_key,
+                    model=self.settings.openai_model,
+                )
+                amount = receipt.amount
+                merchant = receipt.merchant
+                category = receipt.category
+                recognition_note = (
+                    f"Сумма: {amount:.2f} ₽\n" if amount is not None else "Сумма не распознана\n"
+                )
+                recognition_note += f"Магазин: {merchant or 'не распознан'}\nКатегория: {category or 'не определена'}"
+            except Exception:
+                LOGGER.exception("Receipt recognition failed")
+                recognition_note = "Фото сохранено, но распознать чек не удалось."
+        else:
+            try:
+                receipt = await recognize_receipt_locally(local_path)
+                amount = receipt.amount
+                merchant = receipt.merchant
+                category = receipt.category
+                recognition_note = (
+                    f"Сумма: {amount:.2f} ₽\n" if amount is not None else "Сумма не распознана\n"
+                )
+                recognition_note += (
+                    f"Магазин: {merchant or 'не распознан'}\n"
+                    f"Категория: {category or 'не определена'}"
+                )
+            except Exception:
+                LOGGER.exception("Local receipt recognition failed")
+                recognition_note = "Фото сохранено, но локально распознать чек не удалось."
+
+        driver = self.ledger.get_user(user_id)
+        caption = str(message.get("caption", ""))
+        note = caption.strip() or None
+        caption_children = self.extract_children(caption)
+        pending_key = f"pending_beneficiary:{user_id}"
+        pending_children_key = f"pending_children:{user_id}"
+        pending_beneficiary = self.ledger.get_setting(pending_key)
+        pending_children_raw = self.ledger.get_setting(pending_children_key)
+        self.ledger.delete_setting(pending_key)
+        self.ledger.delete_setting(pending_children_key)
+
+        if len(caption_children) >= 2:
+            beneficiaries = caption_children
+        elif pending_children_raw:
+            beneficiaries = [
+                child
+                for child in pending_children_raw.split("|")
+                if child in BENEFICIARIES[:3]
+            ]
+        else:
+            beneficiary = (
+                pending_beneficiary
+                if driver and driver.role == "assistant"
+                else self.extract_beneficiary(caption) or pending_beneficiary
+            )
+            beneficiaries = [beneficiary or "Не распределено"]
+
+        beneficiary_label = " + ".join(beneficiaries)
+        rejection_reasons: list[str] = []
+        if beneficiaries == ["Не распределено"]:
+            if driver and driver.role == "assistant":
+                rejection_reasons.append("не выбран раздел расхода")
+            else:
+                rejection_reasons.append(
+                    "не указан префикс Вика, Егор, Марик или Автотранспорт"
+                )
+        if amount is None:
+            rejection_reasons.append("не удалось прочитать итоговую сумму")
+        if driver and driver.role == "assistant" and not note:
+            rejection_reasons.append("не добавлено короткое описание расхода")
+        accepted = not rejection_reasons
+        receipt_group = f"{user_id}:{message['message_id']}"
+        expense_id = self.ledger.add_expense(
+            telegram_user_id=user_id,
+            beneficiary=beneficiary_label,
+            amount=amount,
+            merchant=merchant,
+            category=category,
+            note=note,
+            receipt_path=str(local_path),
+            receipt_group=receipt_group,
+            status="confirmed" if accepted else "rejected",
+        )
+        allocation_text = f"Отмечен: {beneficiary_label}"
+        status_text = "✅ Принято" if accepted else "❌ Не принято"
+        reason_text = (
+            ""
+            if accepted
+            else "\nПричина: " + "; ".join(rejection_reasons) + "."
+        )
+        if self.is_owner(user_id):
+            keyboard = (
+                self.beneficiary_keyboard(expense_id)
+                if beneficiaries == ["Не распределено"]
+                else None
+            )
+            await self.send_message(
+                chat_id,
+                f"{status_text}. Чек №{expense_id}.{reason_text}\n"
+                f"{allocation_text}.\n{recognition_note}",
+                keyboard,
+            )
+        else:
+            await self.send_message(
+                chat_id,
+                f"{status_text}. Чек №{expense_id}.{reason_text}",
+            )
+            owner_id = self.owner_id()
+            if owner_id:
+                driver_name = driver.display_name if driver else str(user_id)
+                await self.send_photo(
+                    owner_id,
+                    str(photo["file_id"]),
+                    f"{status_text}. Новый чек №{expense_id}.{reason_text}\n"
+                    f"Отправитель: {driver_name}\n"
+                    f"{allocation_text}\n{recognition_note}",
+                )
+
+    async def handle_callback(self, callback: dict[str, Any]) -> None:
+        data = str(callback.get("data", ""))
+        user_id = int(callback["from"]["id"])
+        if data.startswith("owner:"):
+            if not self.is_owner(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Кабинет доступен только владельцу",
+                    show_alert=True,
+                )
+                return
+            await self.handle_owner_callback(callback)
+            return
+        if data.startswith("refund:"):
+            user = self.ledger.get_user(user_id)
+            if not user or user.role != "assistant":
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Доступно только помощнику",
+                    show_alert=True,
+                )
+                return
+            expense_id = int(data.removeprefix("refund:"))
+            expense = self.ledger.get_expense(expense_id)
+            if not expense or expense.telegram_user_id != user_id:
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Чек не найден",
+                    show_alert=True,
+                )
+                return
+            self.ledger.set_setting(f"pending_refund_expense:{user_id}", str(expense_id))
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Выбран чек №{expense_id}",
+            )
+            await self.send_message(
+                int(callback["message"]["chat"]["id"]),
+                f"Введите сумму, которая вернулась на карту по чеку №{expense_id}.",
+            )
+            return
+        if data.startswith("children:"):
+            if not self.is_allowed(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Нет доступа",
+                    show_alert=True,
+                )
+                return
+            children = data.removeprefix("children:").split("|")
+            if len(children) < 2 or any(
+                child not in BENEFICIARIES[:3] for child in children
+            ):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Неверный выбор",
+                    show_alert=True,
+                )
+                return
+            self.ledger.delete_setting(f"pending_beneficiary:{user_id}")
+            self.ledger.set_setting(
+                f"pending_children:{user_id}", "|".join(children)
+            )
+            label = " + ".join(children)
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Выбрано: {label}",
+            )
+            message = callback.get("message", {})
+            if message:
+                await self.send_message(
+                    int(message["chat"]["id"]),
+                    f"Принято: следующий чек будет отмечен — {label}.",
+                    self.keyboard_for(user_id),
+                )
+            return
+        if not data.startswith("beneficiary:"):
+            return
+        _, expense_id_raw, beneficiary = data.split(":", 2)
+        if not self.is_allowed(user_id):
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text="Нет доступа",
+                show_alert=True,
+            )
+            return
+        self.ledger.update_beneficiary(int(expense_id_raw), beneficiary)
+        await self.api(
+            "answerCallbackQuery",
+            callback_query_id=callback["id"],
+            text=f"Записано: {beneficiary}",
+        )
+        message = callback.get("message", {})
+        if message:
+            await self.send_message(
+                int(message["chat"]["id"]),
+                f"Чек №{expense_id_raw} записан: {beneficiary}.",
+            )
+
+    async def handle_update(self, update: dict[str, Any]) -> None:
+        if callback := update.get("callback_query"):
+            await self.handle_callback(callback)
+            return
+        message = update.get("message")
+        if not message or "from" not in message:
+            return
+        user_id = int(message["from"]["id"])
+        text = str(message.get("text", ""))
+        if text.startswith("/start"):
+            await self.handle_start(message)
+            return
+        if not self.is_allowed(user_id):
+            await self.send_message(
+                int(message["chat"]["id"]),
+                f"Доступ не разрешён. Ваш Telegram ID: {user_id}",
+            )
+            return
+        chat_id = int(message["chat"]["id"])
+        user = self.ledger.get_user(user_id)
+        if user and user.role == "assistant" and text:
+            pending_kind = self.ledger.get_setting(f"pending_cash_kind:{user_id}")
+            pending_refund = self.ledger.get_setting(f"pending_refund_expense:{user_id}")
+            if pending_kind:
+                amount = self.parse_amount(text)
+                if amount is None:
+                    await self.send_message(chat_id, "Введите сумму цифрами, например: 50000")
+                else:
+                    self.ledger.delete_setting(f"pending_cash_kind:{user_id}")
+                    await self.record_assistant_movement(chat_id, user_id, pending_kind, amount)
+                return
+            if pending_refund:
+                amount = self.parse_amount(text)
+                if amount is None:
+                    await self.send_message(chat_id, "Введите сумму возврата цифрами.")
+                else:
+                    try:
+                        await self.record_assistant_refund(
+                            chat_id, user_id, int(pending_refund), amount
+                        )
+                    except ValueError as error:
+                        await self.send_message(chat_id, f"Не удалось записать возврат: {error}")
+                    else:
+                        self.ledger.delete_setting(f"pending_refund_expense:{user_id}")
+                return
+        custom_target = (
+            self.ledger.get_setting(f"owner_custom_target:{user_id}")
+            if self.is_owner(user_id)
+            else None
+        )
+        if custom_target and text:
+            await self.handle_custom_period(chat_id, user_id, text, custom_target)
+            return
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
+        if command == "/help":
+            await self.handle_help(chat_id, user_id)
+        elif command == "/drivers":
+            await self.handle_drivers(chat_id, user_id)
+        elif command == "/remove":
+            await self.handle_remove(message)
+        elif text.startswith("/summary"):
+            if self.is_owner(user_id):
+                await self.handle_summary(chat_id)
+            else:
+                await self.send_message(chat_id, "Полная сводка доступна только владельцу.")
+        elif text.startswith("/expense"):
+            await self.handle_manual_expense(message)
+        elif text.strip() == "📊 Кабинет владельца":
+            if self.is_owner(user_id):
+                await self.send_owner_panel(chat_id)
+            else:
+                await self.send_message(chat_id, "Кабинет доступен только владельцу.")
+        elif text.strip() == "💳 Получила перевод":
+            if user and user.role == "assistant":
+                self.ledger.set_setting(f"pending_cash_kind:{user_id}", "transfer")
+                await self.send_message(chat_id, "Введите сумму полученного перевода.")
+        elif text.strip() == "🏢 Взяла из бухгалтерии":
+            if user and user.role == "assistant":
+                self.ledger.set_setting(f"pending_cash_kind:{user_id}", "accounting")
+                await self.send_message(chat_id, "Введите сумму, полученную из бухгалтерии.")
+        elif text.strip() == "↩️ Возврат на карту":
+            if user and user.role == "assistant":
+                recent = self.ledger.recent_expenses(user_id)
+                if recent:
+                    await self.send_message(
+                        chat_id,
+                        "Выберите исходный чек, по которому деньги вернулись:",
+                        self.refund_expense_keyboard(user_id),
+                    )
+                else:
+                    await self.send_message(chat_id, "Подходящих чеков для возврата нет.")
+        elif text.strip() == "💰 Мой остаток":
+            if user and user.role == "assistant":
+                balance = self.ledger.assistant_balance(user_id)
+                await self.send_message(
+                    chat_id,
+                    f"Текущий остаток: {balance:,.2f} ₽".replace(",", " "),
+                    self.assistant_keyboard(),
+                )
+        elif user and user.role == "assistant" and text.strip() in ASSISTANT_CATEGORIES:
+            category_label = text.strip()
+            self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.set_setting(f"pending_beneficiary:{user_id}", category_label)
+            await self.send_message(
+                chat_id,
+                f"Выбран раздел «{category_label}». Теперь отправьте фото чека "
+                "и добавьте короткое описание в подписи.",
+                self.assistant_keyboard(),
+            )
+        elif message.get("photo"):
+            await self.handle_photo(message)
+        elif text.strip().lower() == "несколько детей":
+            await self.send_message(
+                chat_id,
+                "Выберите детей, к которым относится следующий чек:",
+                self.children_keyboard(),
+            )
+        elif beneficiary := self.extract_beneficiary(text):
+            self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.set_setting(f"pending_beneficiary:{user_id}", beneficiary)
+            await self.send_message(
+                chat_id,
+                f"Принято: следующее фото чека будет записано — {beneficiary}.",
+                self.keyboard_for(user_id),
+            )
+        else:
+            await self.handle_help(chat_id, user_id)
+
+    async def run(self) -> None:
+        me = await self.api("getMe")
+        self.username = str(me.get("username", ""))
+        LOGGER.info("Bot @%s started", self.username)
+        await self.api("deleteWebhook", drop_pending_updates=False)
+        while True:
+            try:
+                updates = await self.api(
+                    "getUpdates", offset=self.offset, timeout=30, allowed_updates=["message", "callback_query"]
+                )
+                for update in updates:
+                    self.offset = max(self.offset, int(update["update_id"]) + 1)
+                    try:
+                        await self.handle_update(update)
+                    except Exception:
+                        LOGGER.exception("Could not handle Telegram update")
+            except (httpx.HTTPError, RuntimeError):
+                LOGGER.exception("Telegram polling failed; retrying")
+                await asyncio.sleep(5)
+

@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+data/
+receipts/
+.pytest_cache/
+tmp/
+.DS_Store
+test_receipt.jpg
+*.sqlite3
+

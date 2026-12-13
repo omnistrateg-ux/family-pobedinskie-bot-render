@@ -1,0 +1,617 @@
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Expense:
+    id: int
+    created_at: str
+    telegram_user_id: int
+    beneficiary: str
+    amount: Decimal | None
+    merchant: str | None
+    category: str | None
+    note: str | None
+    receipt_path: str | None
+    receipt_group: str | None
+    refunded: Decimal
+    status: str
+
+    @property
+    def net_amount(self) -> Decimal | None:
+        return None if self.amount is None else max(self.amount - self.refunded, Decimal("0"))
+
+
+@dataclass(frozen=True)
+class CashMovement:
+    id: int
+    created_at: str
+    telegram_user_id: int
+    kind: str
+    amount: Decimal
+    reference_expense_id: int | None
+    note: str | None
+    status: str
+
+
+@dataclass(frozen=True)
+class BotUser:
+    telegram_user_id: int
+    role: str
+    display_name: str
+    beneficiary: str | None
+    active: bool
+
+
+class Ledger:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _initialize(self) -> None:
+        with self.connect() as connection:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    beneficiary TEXT NOT NULL,
+                    amount_kopecks INTEGER,
+                    merchant TEXT,
+                    category TEXT,
+                    note TEXT,
+                    receipt_path TEXT,
+                    receipt_group TEXT,
+                    refunded_kopecks INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                );
+
+                CREATE TABLE IF NOT EXISTS cash_movements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    amount_kopecks INTEGER NOT NULL,
+                    reference_expense_id INTEGER,
+                    note TEXT,
+                    status TEXT NOT NULL DEFAULT 'confirmed'
+                );
+
+                CREATE TABLE IF NOT EXISTS bot_users (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    role TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    beneficiary TEXT,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS invites (
+                    code TEXT PRIMARY KEY,
+                    beneficiary TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'driver',
+                    created_by INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    used_by INTEGER,
+                    used_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_expenses_created_at
+                    ON expenses(created_at);
+                CREATE INDEX IF NOT EXISTS idx_expenses_beneficiary
+                    ON expenses(beneficiary);
+                """
+            )
+            expense_columns = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(expenses)").fetchall()
+            }
+            if "receipt_group" not in expense_columns:
+                connection.execute("ALTER TABLE expenses ADD COLUMN receipt_group TEXT")
+            if "refunded_kopecks" not in expense_columns:
+                connection.execute(
+                    "ALTER TABLE expenses ADD COLUMN refunded_kopecks "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+            if "note" not in expense_columns:
+                connection.execute("ALTER TABLE expenses ADD COLUMN note TEXT")
+            invite_columns = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(invites)").fetchall()
+            }
+            if "role" not in invite_columns:
+                connection.execute(
+                    "ALTER TABLE invites ADD COLUMN role TEXT NOT NULL DEFAULT 'driver'"
+                )
+            connection.execute(
+                """
+                UPDATE expenses
+                SET receipt_group = 'legacy-' || id
+                WHERE receipt_group IS NULL
+                """
+            )
+
+    def upsert_user(
+        self,
+        *,
+        telegram_user_id: int,
+        role: str,
+        display_name: str,
+        beneficiary: str | None,
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO bot_users(
+                    telegram_user_id, role, display_name, beneficiary, active, created_at
+                ) VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    role = excluded.role,
+                    display_name = excluded.display_name,
+                    beneficiary = excluded.beneficiary,
+                    active = 1
+                """,
+                (
+                    telegram_user_id,
+                    role,
+                    display_name,
+                    beneficiary,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                ),
+            )
+
+    def get_user(self, telegram_user_id: int) -> BotUser | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT telegram_user_id, role, display_name, beneficiary, active
+                FROM bot_users WHERE telegram_user_id = ?
+                """,
+                (telegram_user_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return BotUser(
+            telegram_user_id=int(row["telegram_user_id"]),
+            role=str(row["role"]),
+            display_name=str(row["display_name"]),
+            beneficiary=str(row["beneficiary"]) if row["beneficiary"] else None,
+            active=bool(row["active"]),
+        )
+
+    def list_active_users(self) -> list[BotUser]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT telegram_user_id, role, display_name, beneficiary, active
+                FROM bot_users WHERE active = 1 ORDER BY display_name
+                """
+            ).fetchall()
+        return [
+            BotUser(
+                telegram_user_id=int(row["telegram_user_id"]),
+                role=str(row["role"]),
+                display_name=str(row["display_name"]),
+                beneficiary=str(row["beneficiary"]) if row["beneficiary"] else None,
+                active=bool(row["active"]),
+            )
+            for row in rows
+        ]
+
+    def deactivate_user(self, telegram_user_id: int) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE bot_users SET active = 0 WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            )
+            return cursor.rowcount > 0
+
+    def set_user_role(self, telegram_user_id: int, role: str) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE bot_users SET role = ?, active = 1 WHERE telegram_user_id = ?",
+                (role, telegram_user_id),
+            )
+            return cursor.rowcount > 0
+
+    def create_invite(
+        self, code: str, created_by: int, role: str = "driver"
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO invites(code, beneficiary, role, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    code,
+                    "Любой",
+                    role,
+                    created_by,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                ),
+            )
+
+    def redeem_invite(
+        self, code: str, *, telegram_user_id: int, display_name: str
+    ) -> bool:
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT beneficiary, role, used_by FROM invites WHERE code = ?",
+                (code,),
+            ).fetchone()
+            if not row or row["used_by"] is not None:
+                return False
+            connection.execute(
+                "UPDATE invites SET used_by = ?, used_at = ? WHERE code = ?",
+                (telegram_user_id, now, code),
+            )
+            connection.execute(
+                """
+                INSERT INTO bot_users(
+                    telegram_user_id, role, display_name, beneficiary, active, created_at
+                ) VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    role = excluded.role,
+                    display_name = excluded.display_name,
+                    beneficiary = NULL,
+                    active = 1
+                """,
+                (telegram_user_id, str(row["role"]), display_name, None, now),
+            )
+        return True
+
+    def get_setting(self, key: str) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO settings(key, value) VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def delete_setting(self, key: str) -> None:
+        with self.connect() as connection:
+            connection.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    def add_expense(
+        self,
+        *,
+        telegram_user_id: int,
+        beneficiary: str,
+        amount: Decimal | None = None,
+        merchant: str | None = None,
+        category: str | None = None,
+        note: str | None = None,
+        receipt_path: str | None = None,
+        receipt_group: str | None = None,
+        status: str = "pending",
+    ) -> int:
+        amount_kopecks = int(amount * 100) if amount is not None else None
+        receipt_group = receipt_group or f"expense-{uuid.uuid4().hex}"
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO expenses(
+                    created_at, telegram_user_id, beneficiary, amount_kopecks,
+                    merchant, category, note, receipt_path, receipt_group, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                    telegram_user_id,
+                    beneficiary,
+                    amount_kopecks,
+                    merchant,
+                    category,
+                    note,
+                    receipt_path,
+                    receipt_group,
+                    status,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def update_beneficiary(self, expense_id: int, beneficiary: str) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE expenses
+                SET beneficiary = ?,
+                    status = CASE
+                        WHEN amount_kopecks IS NOT NULL THEN 'confirmed'
+                        ELSE 'rejected'
+                    END
+                WHERE id = ?
+                """,
+                (beneficiary, expense_id),
+            )
+
+    def update_recognition(
+        self,
+        expense_id: int,
+        *,
+        amount: Decimal | None,
+        merchant: str | None,
+        category: str | None,
+    ) -> None:
+        amount_kopecks = int(amount * 100) if amount is not None else None
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE expenses
+                SET amount_kopecks = ?, merchant = ?, category = ?
+                WHERE id = ?
+                """,
+                (amount_kopecks, merchant, category, expense_id),
+            )
+
+    def month_summary(self) -> list[tuple[str, Decimal, int]]:
+        month = datetime.now().astimezone().strftime("%Y-%m")
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT beneficiary,
+                       COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
+                       COUNT(DISTINCT receipt_group) AS count
+                FROM expenses
+                WHERE substr(created_at, 1, 7) = ? AND status = 'confirmed'
+                  AND amount_kopecks - refunded_kopecks > 0
+                GROUP BY beneficiary
+                ORDER BY beneficiary
+                """,
+                (month,),
+            ).fetchall()
+        return [
+            (str(row["beneficiary"]), Decimal(int(row["total"])) / 100, int(row["count"]))
+            for row in rows
+        ]
+
+    @staticmethod
+    def _expense_from_row(row: sqlite3.Row) -> Expense:
+        amount = (
+            Decimal(int(row["amount_kopecks"])) / 100
+            if row["amount_kopecks"] is not None
+            else None
+        )
+        return Expense(
+            id=int(row["id"]),
+            created_at=str(row["created_at"]),
+            telegram_user_id=int(row["telegram_user_id"]),
+            beneficiary=str(row["beneficiary"]),
+            amount=amount,
+            merchant=str(row["merchant"]) if row["merchant"] else None,
+            category=str(row["category"]) if row["category"] else None,
+            note=str(row["note"]) if row["note"] else None,
+            receipt_path=str(row["receipt_path"]) if row["receipt_path"] else None,
+            receipt_group=str(row["receipt_group"]) if row["receipt_group"] else None,
+            refunded=Decimal(int(row["refunded_kopecks"] or 0)) / 100,
+            status=str(row["status"]),
+        )
+
+    def report(
+        self,
+        *,
+        start_iso: str,
+        end_iso: str,
+        telegram_user_id: int | None = None,
+        drivers_only: bool = False,
+        limit: int = 20,
+    ) -> tuple[list[Expense], Decimal, int]:
+        filters = [
+            "created_at >= ?",
+            "created_at < ?",
+            "status = 'confirmed'",
+            "amount_kopecks - refunded_kopecks > 0",
+        ]
+        params: list[object] = [start_iso, end_iso]
+        if telegram_user_id is not None:
+            filters.append("telegram_user_id = ?")
+            params.append(telegram_user_id)
+        elif drivers_only:
+            filters.append(
+                "telegram_user_id IN "
+                "(SELECT telegram_user_id FROM bot_users WHERE role = 'driver')"
+            )
+        where = " AND ".join(filters)
+        with self.connect() as connection:
+            summary = connection.execute(
+                f"""
+                SELECT COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
+                       COUNT(DISTINCT receipt_group) AS count
+                FROM expenses WHERE {where}
+                """,
+                params,
+            ).fetchone()
+            rows = connection.execute(
+                f"""
+                SELECT * FROM expenses
+                WHERE {where}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                [*params, limit],
+            ).fetchall()
+        total = Decimal(int(summary["total"])) / 100 if summary else Decimal("0")
+        count = int(summary["count"]) if summary else 0
+        return [self._expense_from_row(row) for row in rows], total, count
+
+    def get_expense(self, expense_id: int) -> Expense | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM expenses WHERE id = ?", (expense_id,)
+            ).fetchone()
+        return self._expense_from_row(row) if row else None
+
+    def recent_expenses(self, telegram_user_id: int, limit: int = 10) -> list[Expense]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM expenses
+                WHERE telegram_user_id = ? AND status = 'confirmed'
+                  AND amount_kopecks IS NOT NULL
+                  AND amount_kopecks - refunded_kopecks > 0
+                ORDER BY created_at DESC, id DESC LIMIT ?
+                """,
+                (telegram_user_id, limit),
+            ).fetchall()
+        return [self._expense_from_row(row) for row in rows]
+
+    def add_cash_movement(
+        self,
+        *,
+        telegram_user_id: int,
+        kind: str,
+        amount: Decimal,
+        reference_expense_id: int | None = None,
+        note: str | None = None,
+    ) -> int:
+        if amount <= 0:
+            raise ValueError("Amount must be positive")
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO cash_movements(
+                    created_at, telegram_user_id, kind, amount_kopecks,
+                    reference_expense_id, note, status
+                ) VALUES (?, ?, ?, ?, ?, ?, 'confirmed')
+                """,
+                (
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                    telegram_user_id,
+                    kind,
+                    int(amount * 100),
+                    reference_expense_id,
+                    note,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def add_refund(
+        self,
+        *,
+        telegram_user_id: int,
+        expense_id: int,
+        amount: Decimal,
+    ) -> int:
+        if amount <= 0:
+            raise ValueError("Сумма должна быть больше нуля")
+        amount_kopecks = int(amount * 100)
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self.connect() as connection:
+            expense = connection.execute(
+                """
+                SELECT amount_kopecks, refunded_kopecks FROM expenses
+                WHERE id = ? AND telegram_user_id = ? AND status = 'confirmed'
+                """,
+                (expense_id, telegram_user_id),
+            ).fetchone()
+            if not expense or expense["amount_kopecks"] is None:
+                raise ValueError("Исходный чек не найден")
+            remaining = int(expense["amount_kopecks"]) - int(expense["refunded_kopecks"] or 0)
+            if amount_kopecks > remaining:
+                raise ValueError(
+                    f"Возврат больше остатка по чеку ({Decimal(remaining) / 100:.2f} ₽)"
+                )
+            cursor = connection.execute(
+                """
+                INSERT INTO cash_movements(
+                    created_at, telegram_user_id, kind, amount_kopecks,
+                    reference_expense_id, status
+                ) VALUES (?, ?, 'refund_card', ?, ?, 'confirmed')
+                """,
+                (now, telegram_user_id, amount_kopecks, expense_id),
+            )
+            connection.execute(
+                "UPDATE expenses SET refunded_kopecks = refunded_kopecks + ? WHERE id = ?",
+                (amount_kopecks, expense_id),
+            )
+            return int(cursor.lastrowid)
+
+    def assistant_balance(self, telegram_user_id: int) -> Decimal:
+        with self.connect() as connection:
+            incoming = connection.execute(
+                """
+                SELECT COALESCE(SUM(amount_kopecks), 0) AS total
+                FROM cash_movements
+                WHERE telegram_user_id = ? AND status = 'confirmed'
+                  AND kind IN ('transfer', 'accounting', 'refund_card')
+                """,
+                (telegram_user_id,),
+            ).fetchone()
+            expenses = connection.execute(
+                """
+                SELECT COALESCE(SUM(amount_kopecks), 0) AS total
+                FROM expenses
+                WHERE telegram_user_id = ? AND status = 'confirmed'
+                  AND amount_kopecks IS NOT NULL
+                """,
+                (telegram_user_id,),
+            ).fetchone()
+        return (
+            Decimal(int(incoming["total"] or 0))
+            - Decimal(int(expenses["total"] or 0))
+        ) / 100
+
+    def assistant_summary(
+        self, telegram_user_id: int, start_iso: str, end_iso: str
+    ) -> dict[str, Decimal | int]:
+        with self.connect() as connection:
+            movements = connection.execute(
+                """
+                SELECT kind, COALESCE(SUM(amount_kopecks), 0) AS total
+                FROM cash_movements
+                WHERE telegram_user_id = ? AND status = 'confirmed'
+                  AND created_at >= ? AND created_at < ?
+                GROUP BY kind
+                """,
+                (telegram_user_id, start_iso, end_iso),
+            ).fetchall()
+            expenses = connection.execute(
+                """
+                SELECT COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
+                       COUNT(*) AS count
+                FROM expenses
+                WHERE telegram_user_id = ? AND status = 'confirmed'
+                  AND created_at >= ? AND created_at < ?
+                  AND amount_kopecks - refunded_kopecks > 0
+                """,
+                (telegram_user_id, start_iso, end_iso),
+            ).fetchone()
+        by_kind = {str(row["kind"]): Decimal(int(row["total"])) / 100 for row in movements}
+        return {
+            "transfer": by_kind.get("transfer", Decimal("0")),
+            "accounting": by_kind.get("accounting", Decimal("0")),
+            "refund": by_kind.get("refund_card", Decimal("0")),
+            "spent": Decimal(int(expenses["total"] or 0)) / 100,
+            "count": int(expenses["count"] or 0),
+            "balance": self.assistant_balance(telegram_user_id),
+        }
+
