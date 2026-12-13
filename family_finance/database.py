@@ -49,6 +49,15 @@ class BotUser:
     active: bool
 
 
+@dataclass(frozen=True)
+class ReceiptItemRow:
+    expense_id: int
+    name: str
+    quantity: Decimal | None
+    unit_price: Decimal | None
+    total: Decimal | None
+
+
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
@@ -114,10 +123,22 @@ class Ledger:
                     used_at TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS receipt_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    expense_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    quantity TEXT,
+                    unit_price_kopecks INTEGER,
+                    total_kopecks INTEGER,
+                    FOREIGN KEY(expense_id) REFERENCES expenses(id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_expenses_created_at
                     ON expenses(created_at);
                 CREATE INDEX IF NOT EXISTS idx_expenses_beneficiary
                     ON expenses(beneficiary);
+                CREATE INDEX IF NOT EXISTS idx_receipt_items_expense
+                    ON receipt_items(expense_id);
                 """
             )
             expense_columns = {
@@ -372,6 +393,152 @@ class Ledger:
                 """,
                 (amount_kopecks, merchant, category, expense_id),
             )
+
+    def replace_receipt_items(
+        self,
+        expense_id: int,
+        items: list[object] | tuple[object, ...],
+    ) -> None:
+        def money_kopecks(value: object) -> int | None:
+            if value is None:
+                return None
+            return int(Decimal(str(value)) * 100)
+
+        with self.connect() as connection:
+            connection.execute(
+                "DELETE FROM receipt_items WHERE expense_id = ?", (expense_id,)
+            )
+            for item in items:
+                name = str(getattr(item, "name", "") or "").strip()
+                if not name:
+                    continue
+                quantity = getattr(item, "quantity", None)
+                connection.execute(
+                    """
+                    INSERT INTO receipt_items(
+                        expense_id, name, quantity, unit_price_kopecks, total_kopecks
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        expense_id,
+                        name,
+                        str(quantity) if quantity is not None else None,
+                        money_kopecks(getattr(item, "unit_price", None)),
+                        money_kopecks(getattr(item, "total", None)),
+                    ),
+                )
+
+    def receipt_items(self, expense_id: int) -> list[ReceiptItemRow]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT expense_id, name, quantity, unit_price_kopecks, total_kopecks
+                FROM receipt_items WHERE expense_id = ? ORDER BY id
+                """,
+                (expense_id,),
+            ).fetchall()
+        return [
+            ReceiptItemRow(
+                expense_id=int(row["expense_id"]),
+                name=str(row["name"]),
+                quantity=(
+                    Decimal(str(row["quantity"]))
+                    if row["quantity"] is not None
+                    else None
+                ),
+                unit_price=(
+                    Decimal(int(row["unit_price_kopecks"])) / 100
+                    if row["unit_price_kopecks"] is not None
+                    else None
+                ),
+                total=(
+                    Decimal(int(row["total_kopecks"])) / 100
+                    if row["total_kopecks"] is not None
+                    else None
+                ),
+            )
+            for row in rows
+        ]
+
+    def expenses_missing_receipt_items(self) -> list[Expense]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT expenses.*
+                FROM expenses
+                WHERE expenses.status = 'confirmed'
+                  AND expenses.receipt_path IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM receipt_items
+                      WHERE receipt_items.expense_id = expenses.id
+                  )
+                ORDER BY expenses.id
+                """
+            ).fetchall()
+        return [self._expense_from_row(row) for row in rows]
+
+    def finance_question_context(
+        self, *, receipt_id: int | None = None, limit: int = 500
+    ) -> list[dict[str, object]]:
+        filters = ["status = 'confirmed'"]
+        params: list[object] = []
+        if receipt_id is not None:
+            filters.append("id = ?")
+            params.append(receipt_id)
+        where = " AND ".join(filters)
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT expenses.*, bot_users.display_name AS sender_name
+                FROM expenses
+                LEFT JOIN bot_users
+                  ON bot_users.telegram_user_id = expenses.telegram_user_id
+                WHERE {where}
+                ORDER BY expenses.created_at DESC, expenses.id DESC LIMIT ?
+                """,
+                [*params, limit],
+            ).fetchall()
+            result: list[dict[str, object]] = []
+            for row in rows:
+                expense = self._expense_from_row(row)
+                item_rows = connection.execute(
+                    """
+                    SELECT name, quantity, unit_price_kopecks, total_kopecks
+                    FROM receipt_items WHERE expense_id = ? ORDER BY id
+                    """,
+                    (expense.id,),
+                ).fetchall()
+                result.append(
+                    {
+                        "receipt_id": expense.id,
+                        "created_at": expense.created_at,
+                        "sender_telegram_id": expense.telegram_user_id,
+                        "sender": row["sender_name"],
+                        "beneficiary": expense.beneficiary,
+                        "amount": str(expense.net_amount) if expense.net_amount is not None else None,
+                        "merchant": expense.merchant,
+                        "category": expense.category,
+                        "note": expense.note,
+                        "items": [
+                            {
+                                "name": str(item["name"]),
+                                "quantity": item["quantity"],
+                                "unit_price": (
+                                    str(Decimal(int(item["unit_price_kopecks"])) / 100)
+                                    if item["unit_price_kopecks"] is not None
+                                    else None
+                                ),
+                                "total": (
+                                    str(Decimal(int(item["total_kopecks"])) / 100)
+                                    if item["total_kopecks"] is not None
+                                    else None
+                                ),
+                            }
+                            for item in item_rows
+                        ],
+                    }
+                )
+        return result
 
     def month_summary(self) -> list[tuple[str, Decimal, int]]:
         month = datetime.now().astimezone().strftime("%Y-%m")

@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from family_finance.database import Ledger
+from family_finance.openai_receipts import ReceiptItem
 from family_finance.telegram_api import TelegramBot
 
 
@@ -117,6 +118,61 @@ def test_owner_keyboard_has_private_cabinet_button():
 
     assert "📊 Кабинет владельца" in owner_labels
     assert "📊 Кабинет владельца" not in driver_labels
+    assert "💬 Спросить бухгалтера" in owner_labels
+    assert "💬 Спросить бухгалтера" not in driver_labels
+
+
+def test_receipt_items_are_available_to_owner_questions(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=333,
+        role="driver",
+        display_name="Роман",
+        beneficiary=None,
+    )
+    expense_id = ledger.add_expense(
+        telegram_user_id=333,
+        beneficiary="Марик",
+        amount=Decimal("350"),
+        merchant="Булочная",
+        status="confirmed",
+        receipt_path="receipts/example.jpg",
+    )
+    ledger.replace_receipt_items(
+        expense_id,
+        [
+            ReceiptItem(
+                name="Круассан",
+                quantity=Decimal("2"),
+                unit_price=Decimal("175"),
+                total=Decimal("350"),
+            )
+        ],
+    )
+
+    items = ledger.receipt_items(expense_id)
+    context = ledger.finance_question_context(receipt_id=expense_id)
+
+    assert items[0].name == "Круассан"
+    assert items[0].quantity == Decimal("2")
+    assert context[0]["sender"] == "Роман"
+    assert context[0]["items"][0]["total"] == "350"
+    assert ledger.expenses_missing_receipt_items() == []
+
+
+def test_owner_can_reference_receipt_in_reply():
+    message = {
+        "text": "Почему такие траты?",
+        "reply_to_message": {"caption": "✅ Принято. Новый чек №84."},
+    }
+
+    assert TelegramBot.referenced_receipt_id(message) == 84
+    assert (
+        TelegramBot.sender_question_from_text(
+            "Спроси у Романа, почему такие траты?"
+        )
+        == "почему такие траты?"
+    )
 
 
 def test_report_filters_driver_period_and_confirmed_receipts(tmp_path):

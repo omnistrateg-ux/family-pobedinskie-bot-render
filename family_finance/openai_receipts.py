@@ -10,10 +10,28 @@ import httpx
 
 
 @dataclass(frozen=True)
+class ReceiptItem:
+    name: str
+    quantity: Decimal | None
+    unit_price: Decimal | None
+    total: Decimal | None
+
+
+@dataclass(frozen=True)
 class ReceiptData:
     amount: Decimal | None
     merchant: str | None
     category: str | None
+    items: tuple[ReceiptItem, ...] = ()
+
+
+def _decimal_or_none(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
 
 
 async def recognize_receipt(
@@ -33,7 +51,11 @@ async def recognize_receipt(
                             "Распознай кассовый чек. Верни только JSON без markdown: "
                             '{"amount": число или null, "merchant": строка или null, '
                             '"category": одна из ["питание","спорт","одежда","образование",'
-                            '"развлечения","транспорт","здоровье","дом","другое"]}.'
+                            '"развлечения","транспорт","здоровье","дом","другое"], '
+                            '"items": [{"name": строка, "quantity": число или null, '
+                            '"unit_price": число или null, "total": число или null}]}.'
+                            " В items перечисли все видимые товарные позиции. Не выдумывай "
+                            "нечитаемые названия, количества или цены."
                         ),
                     },
                     {
@@ -67,13 +89,90 @@ async def recognize_receipt(
         raise ValueError("OpenAI response did not contain output_text")
 
     parsed = json.loads(output_text)
-    try:
-        amount = Decimal(str(parsed["amount"])) if parsed.get("amount") is not None else None
-    except (InvalidOperation, ValueError):
-        amount = None
+    amount = _decimal_or_none(parsed.get("amount"))
+    items: list[ReceiptItem] = []
+    for raw_item in parsed.get("items") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        name = str(raw_item.get("name") or "").strip()
+        if not name:
+            continue
+        items.append(
+            ReceiptItem(
+                name=name,
+                quantity=_decimal_or_none(raw_item.get("quantity")),
+                unit_price=_decimal_or_none(raw_item.get("unit_price")),
+                total=_decimal_or_none(raw_item.get("total")),
+            )
+        )
     return ReceiptData(
         amount=amount,
         merchant=parsed.get("merchant"),
         category=parsed.get("category"),
+        items=tuple(items),
     )
+
+
+async def answer_finance_question(
+    question: str,
+    *,
+    context: list[dict[str, object]],
+    api_key: str,
+    model: str,
+) -> str:
+    payload = {
+        "model": model,
+        "input": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            "Ты семейный бухгалтер. Отвечай по-русски, кратко и точно, "
+                            "используя только переданные данные. Для вопросов о количестве "
+                            "товаров суммируй quantity. Если quantity не распознано, прямо "
+                            "скажи, что точное количество определить нельзя. Не выдумывай "
+                            "товары, суммы, даты или магазины. Денежные суммы указывай в рублях."
+                        ),
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            f"Вопрос владельца: {question}\n\n"
+                            "Данные семейной бухгалтерии (JSON):\n"
+                            f"{json.dumps(context, ensure_ascii=False, default=str)}"
+                        ),
+                    }
+                ],
+            },
+        ],
+    }
+    async with httpx.AsyncClient(timeout=90) as client:
+        response = await client.post(
+            "https://api.openai.com/v1/responses",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        response.raise_for_status()
+        body = response.json()
+
+    output_text = body.get("output_text")
+    if not output_text:
+        for item in body.get("output", []):
+            for content in item.get("content", []):
+                if content.get("type") == "output_text":
+                    output_text = content.get("text")
+                    break
+    if not output_text:
+        raise ValueError("OpenAI response did not contain output_text")
+    return str(output_text).strip()
 

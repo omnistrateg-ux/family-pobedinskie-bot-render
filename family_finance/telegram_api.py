@@ -13,7 +13,7 @@ import httpx
 from .config import Settings
 from .database import Expense, Ledger
 from .local_receipts import recognize_receipt_locally
-from .openai_receipts import recognize_receipt
+from .openai_receipts import answer_finance_question, recognize_receipt
 
 
 LOGGER = logging.getLogger(__name__)
@@ -67,12 +67,17 @@ class TelegramBot:
     @staticmethod
     def selection_keyboard(owner: bool = False) -> dict[str, Any]:
         rows = [
-                [{"text": "Вика"}, {"text": "Марик"}, {"text": "Егор"}],
-                [{"text": "Несколько детей"}],
-                [{"text": "Автотранспорт"}, {"text": "Личное"}],
-            ]
+            [{"text": "Вика"}, {"text": "Марик"}, {"text": "Егор"}],
+            [{"text": "Несколько детей"}],
+            [{"text": "Автотранспорт"}, {"text": "Личное"}],
+        ]
         if owner:
-            rows.append([{"text": "📊 Кабинет владельца"}])
+            rows.extend(
+                [
+                    [{"text": "📊 Кабинет владельца"}],
+                    [{"text": "💬 Спросить бухгалтера"}],
+                ]
+            )
         return {
             "keyboard": rows,
             "resize_keyboard": True,
@@ -113,6 +118,7 @@ class TelegramBot:
                 [{"text": "🧾 Последние чеки", "callback_data": "owner:report:all:30d"}],
                 [{"text": "📅 Выбрать период", "callback_data": "owner:period:all"}],
                 [{"text": "📊 Текущий месяц", "callback_data": "owner:report:all:month"}],
+                [{"text": "💬 Спросить бухгалтера", "callback_data": "owner:ask"}],
             ]
         }
 
@@ -199,13 +205,40 @@ class TelegramBot:
             payload["reply_markup"] = reply_markup
         await self.api("sendMessage", **payload)
 
-    async def send_photo(self, chat_id: int, file_id: str, caption: str) -> None:
-        await self.api(
-            "sendPhoto",
-            chat_id=chat_id,
-            photo=file_id,
-            caption=caption[:1024],
-        )
+    async def send_photo(
+        self,
+        chat_id: int,
+        file_id: str,
+        caption: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "photo": file_id,
+            "caption": caption[:1024],
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        await self.api("sendPhoto", **payload)
+
+    @staticmethod
+    def receipt_actions_keyboard(expense_id: int) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "💬 Расшифровать или спросить ИИ",
+                        "callback_data": f"owner:ask_receipt:{expense_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "❓ Спросить отправителя",
+                        "callback_data": f"owner:ask_sender:{expense_id}",
+                    }
+                ],
+            ]
+        }
 
     async def send_local_photo(self, chat_id: int, path: Path, caption: str) -> None:
         with path.open("rb") as handle:
@@ -487,11 +520,110 @@ class TelegramBot:
         )
         if expense.note:
             caption += f"\nОписание: {expense.note}"
+        items = self.ledger.receipt_items(expense.id)
+        if items:
+            item_lines = []
+            for item in items[:12]:
+                quantity = f" × {item.quantity}" if item.quantity is not None else ""
+                total = f" — {item.total:,.2f} ₽".replace(",", " ") if item.total is not None else ""
+                item_lines.append(f"• {item.name}{quantity}{total}")
+            caption += "\n\nПозиции:\n" + "\n".join(item_lines)
+            if len(items) > 12:
+                caption += f"\n…ещё {len(items) - 12}"
         path = Path(expense.receipt_path) if expense.receipt_path else None
+        if path and not path.is_file():
+            cloud_path = self.settings.receipts_dir / path.name
+            path = cloud_path if cloud_path.is_file() else path
         if path and path.is_file():
             await self.send_local_photo(chat_id, path, caption)
         else:
             await self.send_message(chat_id, caption + "\n\nФотография не сохранилась.")
+        await self.send_message(
+            chat_id,
+            f"Что сделать с чеком №{expense.id}?",
+            self.receipt_actions_keyboard(expense.id),
+        )
+
+    @staticmethod
+    def referenced_receipt_id(message: dict[str, Any]) -> int | None:
+        parts = [str(message.get("text", "")), str(message.get("caption", ""))]
+        reply = message.get("reply_to_message") or {}
+        parts.extend([str(reply.get("text", "")), str(reply.get("caption", ""))])
+        for value in parts:
+            match = re.search(r"чек\s*№?\s*(\d+)", value, re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+        return None
+
+    @staticmethod
+    def sender_question_from_text(text: str) -> str | None:
+        match = re.match(
+            r"^\s*спроси(?:те)?[^,:–—-]*[,:–—-]\s*(.+?)\s*$",
+            text,
+            re.IGNORECASE,
+        )
+        return match.group(1) if match else None
+
+    async def handle_owner_finance_question(
+        self,
+        chat_id: int,
+        question: str,
+        *,
+        receipt_id: int | None = None,
+    ) -> None:
+        if not self.settings.openai_api_key:
+            await self.send_message(chat_id, "OpenAI API пока не подключён.")
+            return
+        context = self.ledger.finance_question_context(receipt_id=receipt_id)
+        if receipt_id is not None and not context:
+            await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
+            return
+        await self.send_message(chat_id, "Считаю по сохранённым чекам…")
+        try:
+            answer = await answer_finance_question(
+                question,
+                context=context,
+                api_key=self.settings.openai_api_key,
+                model=self.settings.openai_model,
+            )
+        except Exception:
+            LOGGER.exception("Owner finance question failed")
+            await self.send_message(
+                chat_id,
+                "Не удалось обработать вопрос. Попробуйте сформулировать его ещё раз.",
+            )
+            return
+        for start in range(0, len(answer), 4000):
+            await self.send_message(chat_id, answer[start : start + 4000])
+
+    async def relay_owner_question_to_sender(
+        self, chat_id: int, expense_id: int, question: str
+    ) -> None:
+        expense = self.ledger.get_expense(expense_id)
+        if not expense:
+            await self.send_message(chat_id, f"Чек №{expense_id} не найден.")
+            return
+        sender = self.ledger.get_user(expense.telegram_user_id)
+        sender_name = sender.display_name if sender else str(expense.telegram_user_id)
+        await self.send_message(
+            expense.telegram_user_id,
+            f"Владелец задаёт вопрос по чеку №{expense.id}:\n\n{question}\n\n"
+            "Нажмите кнопку ниже и напишите ответ.",
+            {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "✍️ Ответить владельцу",
+                            "callback_data": f"sender:reply:{expense.id}",
+                        }
+                    ]
+                ]
+            },
+        )
+        await self.send_message(
+            chat_id,
+            f"Вопрос по чеку №{expense.id} отправлен: {sender_name}.",
+        )
 
     async def handle_owner_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data", ""))
@@ -499,6 +631,35 @@ class TelegramBot:
         await self.api("answerCallbackQuery", callback_query_id=callback["id"])
         if data == "owner:panel":
             await self.send_owner_panel(chat_id)
+            return
+        if data == "owner:ask":
+            self.ledger.set_setting(f"pending_owner_question:{self.owner_id()}", "all")
+            await self.send_message(
+                chat_id,
+                "Задайте вопрос о чеках или расходах. Например: «Сколько круассанов "
+                "купили в декабре?»",
+            )
+            return
+        if data.startswith("owner:ask_receipt:"):
+            expense_id = int(data.removeprefix("owner:ask_receipt:"))
+            self.ledger.set_setting(
+                f"pending_owner_question:{self.owner_id()}", str(expense_id)
+            )
+            await self.send_message(
+                chat_id,
+                f"Что хотите узнать о чеке №{expense_id}? Например: «Расшифруй попунктно».",
+            )
+            return
+        if data.startswith("owner:ask_sender:"):
+            expense_id = int(data.removeprefix("owner:ask_sender:"))
+            self.ledger.set_setting(
+                f"pending_owner_sender_question:{self.owner_id()}", str(expense_id)
+            )
+            await self.send_message(
+                chat_id,
+                f"Напишите вопрос отправителю по чеку №{expense_id}. Например: "
+                "«Почему такие траты?»",
+            )
             return
         if data == "owner:drivers":
             await self.send_message(
@@ -865,6 +1026,7 @@ class TelegramBot:
         amount = None
         merchant = None
         category = None
+        receipt_items: tuple[object, ...] = ()
         recognition_note = ""
         if self.settings.openai_api_key:
             try:
@@ -876,6 +1038,7 @@ class TelegramBot:
                 amount = receipt.amount
                 merchant = receipt.merchant
                 category = receipt.category
+                receipt_items = receipt.items
                 recognition_note = (
                     f"Сумма: {amount:.2f} ₽\n" if amount is not None else "Сумма не распознана\n"
                 )
@@ -953,6 +1116,8 @@ class TelegramBot:
             receipt_group=receipt_group,
             status="confirmed" if accepted else "rejected",
         )
+        if receipt_items:
+            self.ledger.replace_receipt_items(expense_id, receipt_items)
         allocation_text = f"Отмечен: {beneficiary_label}"
         status_text = "✅ Принято" if accepted else "❌ Не принято"
         reason_text = (
@@ -986,11 +1151,36 @@ class TelegramBot:
                     f"{status_text}. Новый чек №{expense_id}.{reason_text}\n"
                     f"Отправитель: {driver_name}\n"
                     f"{allocation_text}\n{recognition_note}",
+                    self.receipt_actions_keyboard(expense_id),
                 )
 
     async def handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data", ""))
         user_id = int(callback["from"]["id"])
+        if data.startswith("sender:reply:"):
+            expense_id = int(data.removeprefix("sender:reply:"))
+            expense = self.ledger.get_expense(expense_id)
+            if not expense or expense.telegram_user_id != user_id:
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Ответить может только отправитель чека",
+                    show_alert=True,
+                )
+                return
+            self.ledger.set_setting(
+                f"pending_sender_answer:{user_id}", str(expense_id)
+            )
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Ответ для чека №{expense_id}",
+            )
+            await self.send_message(
+                int(callback["message"]["chat"]["id"]),
+                f"Напишите ответ владельцу по чеку №{expense_id} одним сообщением.",
+            )
+            return
         if data.startswith("owner:"):
             if not self.is_owner(user_id):
                 await self.api(
@@ -1115,6 +1305,47 @@ class TelegramBot:
             return
         chat_id = int(message["chat"]["id"])
         user = self.ledger.get_user(user_id)
+        pending_sender_answer = self.ledger.get_setting(
+            f"pending_sender_answer:{user_id}"
+        )
+        if pending_sender_answer and text:
+            self.ledger.delete_setting(f"pending_sender_answer:{user_id}")
+            expense_id = int(pending_sender_answer)
+            sender_name = user.display_name if user else self.display_name(message)
+            owner_id = self.owner_id()
+            if owner_id:
+                await self.send_message(
+                    owner_id,
+                    f"Ответ от {sender_name} по чеку №{expense_id}:\n\n{text.strip()}",
+                )
+            await self.send_message(chat_id, "Ответ передан владельцу.")
+            return
+        if self.is_owner(user_id) and text:
+            pending_sender_question = self.ledger.get_setting(
+                f"pending_owner_sender_question:{user_id}"
+            )
+            if pending_sender_question:
+                self.ledger.delete_setting(
+                    f"pending_owner_sender_question:{user_id}"
+                )
+                await self.relay_owner_question_to_sender(
+                    chat_id, int(pending_sender_question), text.strip()
+                )
+                return
+            pending_owner_question = self.ledger.get_setting(
+                f"pending_owner_question:{user_id}"
+            )
+            if pending_owner_question:
+                self.ledger.delete_setting(f"pending_owner_question:{user_id}")
+                receipt_id = (
+                    int(pending_owner_question)
+                    if pending_owner_question.isdigit()
+                    else self.referenced_receipt_id(message)
+                )
+                await self.handle_owner_finance_question(
+                    chat_id, text.strip(), receipt_id=receipt_id
+                )
+                return
         if user and user.role == "assistant" and text:
             pending_kind = self.ledger.get_setting(f"pending_cash_kind:{user_id}")
             pending_refund = self.ledger.get_setting(f"pending_refund_expense:{user_id}")
@@ -1167,6 +1398,16 @@ class TelegramBot:
                 await self.send_owner_panel(chat_id)
             else:
                 await self.send_message(chat_id, "Кабинет доступен только владельцу.")
+        elif text.strip() == "💬 Спросить бухгалтера":
+            if self.is_owner(user_id):
+                self.ledger.set_setting(f"pending_owner_question:{user_id}", "all")
+                await self.send_message(
+                    chat_id,
+                    "Задайте вопрос о чеках или расходах. Например: «Сколько "
+                    "круассанов купили в декабре?»",
+                )
+            else:
+                await self.send_message(chat_id, "Доступно только владельцу.")
         elif text.strip() == "💳 Получила перевод":
             if user and user.role == "assistant":
                 self.ledger.set_setting(f"pending_cash_kind:{user_id}", "transfer")
@@ -1220,6 +1461,19 @@ class TelegramBot:
                 f"Принято: следующее фото чека будет записано — {beneficiary}.",
                 self.keyboard_for(user_id),
             )
+        elif self.is_owner(user_id) and text.strip():
+            receipt_id = self.referenced_receipt_id(message)
+            sender_question = self.sender_question_from_text(text)
+            if receipt_id is not None and sender_question:
+                await self.relay_owner_question_to_sender(
+                    chat_id, receipt_id, sender_question
+                )
+            else:
+                await self.handle_owner_finance_question(
+                    chat_id,
+                    text.strip(),
+                    receipt_id=receipt_id,
+                )
         else:
             await self.handle_help(chat_id, user_id)
 
