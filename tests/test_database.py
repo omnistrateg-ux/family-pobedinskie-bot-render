@@ -227,6 +227,15 @@ def test_owner_can_reference_receipt_in_reply():
     )
 
 
+def test_owner_can_reference_receipt_in_natural_russian():
+    assert TelegramBot.receipt_id_from_text("Покажи чек номер 4 от Романа") == 4
+    assert TelegramBot.receipt_id_from_text("Найди чек Романа номер 4") == 4
+    assert TelegramBot.receipt_id_from_text("Что было в чеке номер четыре?") == 4
+    assert TelegramBot.receipt_id_from_text("Расшифруй чек №104") == 104
+    assert TelegramBot.asks_to_show_receipt("Покажи чек номер четыре") is True
+    assert TelegramBot.asks_to_show_receipt("Почему в чеке №4 такая сумма?") is False
+
+
 def test_report_filters_driver_period_and_confirmed_receipts(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite3")
     ledger.upsert_user(

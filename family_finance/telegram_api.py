@@ -681,10 +681,75 @@ class TelegramBot:
         reply = message.get("reply_to_message") or {}
         parts.extend([str(reply.get("text", "")), str(reply.get("caption", ""))])
         for value in parts:
-            match = re.search(r"чек\s*№?\s*(\d+)", value, re.IGNORECASE)
-            if match:
-                return int(match.group(1))
+            receipt_id = TelegramBot.receipt_id_from_text(value)
+            if receipt_id is not None:
+                return receipt_id
         return None
+
+    @staticmethod
+    def receipt_id_from_text(text: str) -> int | None:
+        normalized = text.lower().replace("ё", "е")
+        digit_patterns = (
+            r"\bчек(?:а|у|е|ом)?\s*(?:№|номер)?\s*(\d+)\b",
+            r"\bчек(?:а|у|е|ом)?(?:\s+[а-яa-z-]+){0,4}\s+(?:№|номер)\s*(\d+)\b",
+        )
+        for pattern in digit_patterns:
+            if match := re.search(pattern, normalized, re.IGNORECASE):
+                return int(match.group(1))
+
+        number_words = {
+            "один": 1,
+            "первый": 1,
+            "первого": 1,
+            "два": 2,
+            "второй": 2,
+            "второго": 2,
+            "три": 3,
+            "третий": 3,
+            "третьего": 3,
+            "четыре": 4,
+            "четвертый": 4,
+            "четвертого": 4,
+            "пять": 5,
+            "пятый": 5,
+            "пятого": 5,
+            "шесть": 6,
+            "шестой": 6,
+            "семь": 7,
+            "седьмой": 7,
+            "восемь": 8,
+            "восьмой": 8,
+            "девять": 9,
+            "девятый": 9,
+            "десять": 10,
+            "десятый": 10,
+        }
+        words = "|".join(number_words)
+        word_patterns = (
+            rf"\bчек(?:а|у|е|ом)?\s*(?:№|номер)?\s*({words})\b",
+            rf"\bчек(?:а|у|е|ом)?(?:\s+[а-яa-z-]+){{0,4}}\s+(?:№|номер)\s*({words})\b",
+        )
+        for pattern in word_patterns:
+            if match := re.search(pattern, normalized, re.IGNORECASE):
+                return number_words[match.group(1)]
+        return None
+
+    @staticmethod
+    def asks_to_show_receipt(text: str) -> bool:
+        normalized = text.lower().replace("ё", "е")
+        return "чек" in normalized and any(
+            phrase in normalized
+            for phrase in (
+                "покажи",
+                "показать",
+                "найди",
+                "найти",
+                "открой",
+                "пришли",
+                "что за чек",
+                "фото чека",
+            )
+        )
 
     @staticmethod
     def sender_question_from_text(text: str) -> str | None:
@@ -702,6 +767,9 @@ class TelegramBot:
         *,
         receipt_id: int | None = None,
     ) -> None:
+        if receipt_id is not None and self.asks_to_show_receipt(question):
+            await self.send_owner_receipt(chat_id, receipt_id)
+            return
         if not self.settings.openai_api_key:
             await self.send_message(chat_id, "OpenAI API пока не подключён.")
             return

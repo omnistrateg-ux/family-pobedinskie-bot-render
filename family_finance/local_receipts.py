@@ -19,7 +19,7 @@ class LocalReceiptData:
 
 def _money_values(text: str) -> list[Decimal]:
     values: list[Decimal] = []
-    for raw in re.findall(r"(?<!\d)(\d[\d \u00a0]{0,12}[.,]\d{2})(?!\d)", text):
+    for raw in re.findall(r"(?<!\d)(\d[\d \u00a0]{0,12}[.,]\d{1,2})(?!\d)", text):
         normalized = raw.replace(" ", "").replace(",", ".")
         try:
             values.append(Decimal(normalized))
@@ -31,7 +31,29 @@ def _money_values(text: str) -> list[Decimal]:
 def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
     cleaned = [" ".join(line.split()) for line in lines if line.strip()]
     amount: Decimal | None = None
+
+    # Bank-terminal slips can be photographed on top of a work order. In that
+    # case the document contains many attractive but incorrect candidates such
+    # as a repeated hourly rate or a subtotal for labour. Payment labels are the
+    # strongest evidence and must win over generic "ИТОГ" rows elsewhere.
+    payment_labels = (
+        "СУММА ПЕРЕВОДА",
+        "ВНЕСЕНО/АВТОРИЗОВАНО",
+        "ВНЕСЕНО / АВТОРИЗОВАНО",
+        "ИТОГО К ОПЛАТЕ",
+        "К ОПЛАТЕ",
+    )
     for index, line in enumerate(cleaned):
+        upper = line.upper()
+        if any(label in upper for label in payment_labels):
+            candidates = _money_values(" ".join(cleaned[index : index + 2]))
+            if candidates:
+                amount = candidates[0]
+                break
+
+    for index, line in enumerate(cleaned):
+        if amount is not None:
+            break
         upper = line.upper()
         if re.search(r"\b(ИТОГ|ИТОГО|TOTAL)\b", upper):
             candidates = _money_values(line)
@@ -89,6 +111,15 @@ def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
     lower = joined.lower()
     category = "другое"
     category_keywords = {
+        "автотранспорт": (
+            "автомоб",
+            "автосервис",
+            "тормоз",
+            "двигател",
+            "кузов",
+            "инфинити",
+            "infiniti",
+        ),
         "питание": ("ресторан", "кафе", "продукт", "блюдо", "бутерброд", "вино"),
         "спорт": ("спорт", "фитнес", "трениров"),
         "одежда": ("одежд", "обув", "курт", "брюк"),

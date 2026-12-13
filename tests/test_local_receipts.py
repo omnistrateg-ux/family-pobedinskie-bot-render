@@ -35,3 +35,20 @@ def test_parse_perspective_supermarket_receipt():
 
     assert receipt.amount == Decimal("333.98")
     assert receipt.merchant == "Перекрёсток"
+
+
+def test_payment_slip_total_wins_over_repeated_hourly_rate():
+    receipt = parse_receipt_lines(
+        [
+            "АО НКО ЭЛЕКСНЕТ",
+            "Внесено/авторизовано: 152 920,9 руб.",
+            "Сумма перевода: 152 920,9 руб.",
+            "Автомобиль: Infiniti QX80",
+            "Замена ламп подсветки номера 6 500,00",
+            "Проверка датчика парковки 6 500,00",
+            "Итого по работам, руб. 69 070,00",
+        ]
+    )
+
+    assert receipt.amount == Decimal("152920.9")
+    assert receipt.category == "автотранспорт"
