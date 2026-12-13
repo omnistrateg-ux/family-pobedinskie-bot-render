@@ -12,14 +12,15 @@
   <rect x="28" y="175" width="580" height="118" rx="30" fill="#33283a"/>
   <text x="58" y="226" font-family="-apple-system,Arial" font-size="28" fill="#fff">Главное меню владельца.</text>
   <text x="58" y="266" font-family="-apple-system,Arial" font-size="24" fill="#cfc6d4">Все отчёты открываются внутри «Расходы».</text>
-  <rect x="25" y="850" width="700" height="72" rx="36" fill="#25262b" stroke="#414247"/>
-  <text x="62" y="895" font-family="-apple-system,Arial" font-size="26" fill="#9c9da2">Выберите действие</text>
-  <rect x="0" y="945" width="750" height="335" rx="38" fill="#121315"/>
-  <rect x="30" y="975" width="337" height="105" rx="18" fill="#3e3f43"/>
-  <rect x="383" y="975" width="337" height="105" rx="18" fill="#3e3f43"/>
-  <rect x="30" y="1095" width="690" height="105" rx="18" fill="#3e3f43"/>
-  <text x="198" y="1041" text-anchor="middle" font-family="-apple-system,Arial" font-size="28" font-weight="600" fill="#fff">🧾 Новый чек</text>
-  <text x="551" y="1041" text-anchor="middle" font-family="-apple-system,Arial" font-size="28" font-weight="600" fill="#fff">📊 Расходы</text>
-  <text x="375" y="1161" text-anchor="middle" font-family="-apple-system,Arial" font-size="30" font-weight="600" fill="#fff">💬 Вопрос</text>
+  <rect x="28" y="312" width="282" height="82" rx="16" fill="#7b43d6"/>
+  <rect x="326" y="312" width="282" height="82" rx="16" fill="#7b43d6"/>
+  <text x="169" y="364" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">📊 Расходы</text>
+  <text x="467" y="364" text-anchor="middle" font-family="-apple-system,Arial" font-size="27" font-weight="600" fill="#fff">💬 Вопрос</text>
+  <rect x="58" y="440" width="634" height="118" rx="24" fill="#231c2b" stroke="#4b3b59" stroke-width="2"/>
+  <text x="375" y="486" text-anchor="middle" font-family="-apple-system,Arial" font-size="24" font-weight="600" fill="#d5bedf">Чек отправляется сразу через скрепку</text>
+  <text x="375" y="526" text-anchor="middle" font-family="-apple-system,Arial" font-size="23" fill="#b9acbf">Без отдельной кнопки «Новый чек»</text>
+  <rect x="25" y="1110" width="700" height="82" rx="41" fill="#25262b" stroke="#414247"/>
+  <text x="58" y="1162" font-family="-apple-system,Arial" font-size="34" fill="#d8d8dc">📎</text>
+  <text x="112" y="1162" font-family="-apple-system,Arial" font-size="25" fill="#9c9da2">Напишите вопрос или отправьте чек</text>
   <text x="375" y="1250" text-anchor="middle" font-family="-apple-system,Arial" font-size="21" fill="#777a80">Актуальное меню</text>
 </svg>

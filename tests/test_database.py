@@ -104,15 +104,17 @@ def test_persistent_selection_keyboard():
 
 def test_owner_keyboard_has_private_cabinet_button():
     owner_keyboard = TelegramBot.selection_keyboard(owner=True)
+    owner_home = TelegramBot.owner_home_keyboard()
     owner_labels = [
-        button["text"] for row in owner_keyboard["keyboard"] for button in row
+        button["text"] for row in owner_home["inline_keyboard"] for button in row
     ]
     driver_keyboard = TelegramBot.selection_keyboard(owner=False)
     driver_labels = [
         button["text"] for row in driver_keyboard["keyboard"] for button in row
     ]
 
-    assert owner_labels == ["🧾 Новый чек", "📊 Расходы", "💬 Вопрос"]
+    assert owner_keyboard == {"remove_keyboard": True}
+    assert owner_labels == ["📊 Расходы", "💬 Вопрос"]
     assert "📊 Расходы" not in driver_labels
     assert "💬 Вопрос" not in driver_labels
 

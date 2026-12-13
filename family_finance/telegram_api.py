@@ -26,7 +26,7 @@ ASSISTANT_CATEGORIES = (
     "Офис",
     "Сиделка",
 )
-MENU_REFRESH_VERSION = "2026-12-13-simple-menus-v1"
+MENU_REFRESH_VERSION = "2026-12-13-owner-inline-menu-v2"
 
 
 class TelegramBot:
@@ -68,22 +68,27 @@ class TelegramBot:
     @staticmethod
     def selection_keyboard(owner: bool = False) -> dict[str, Any]:
         if owner:
-            rows = [
-                [{"text": "🧾 Новый чек"}, {"text": "📊 Расходы"}],
-                [{"text": "💬 Вопрос"}],
-            ]
-            placeholder = "Выберите действие"
-        else:
-            rows = [
-                [{"text": "🧾 Новый чек"}],
-                [{"text": "ℹ️ Помощь"}],
-            ]
-            placeholder = "Нажмите «Новый чек»"
+            return {"remove_keyboard": True}
+        rows = [
+            [{"text": "🧾 Новый чек"}],
+            [{"text": "ℹ️ Помощь"}],
+        ]
         return {
             "keyboard": rows,
             "resize_keyboard": True,
             "is_persistent": True,
-            "input_field_placeholder": placeholder,
+            "input_field_placeholder": "Нажмите «Новый чек»",
+        }
+
+    @staticmethod
+    def owner_home_keyboard() -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 Расходы", "callback_data": "owner:panel"},
+                    {"text": "💬 Вопрос", "callback_data": "owner:ask"},
+                ]
+            ]
         }
 
     @staticmethod
@@ -104,7 +109,7 @@ class TelegramBot:
 
     def keyboard_for(self, user_id: int) -> dict[str, Any]:
         if self.is_owner(user_id):
-            return self.selection_keyboard(True)
+            return self.owner_home_keyboard()
         user = self.ledger.get_user(user_id)
         if user and user.role == "assistant":
             return self.assistant_keyboard()
@@ -115,8 +120,8 @@ class TelegramBot:
         owner_id = self.owner_id()
         if owner_id is not None:
             targets[owner_id] = (
-                "Меню обновлено. Основные действия собраны в трёх кнопках.",
-                self.selection_keyboard(True),
+                "Меню владельца обновлено. Отправляйте чек сразу через скрепку.",
+                self.owner_home_keyboard(),
             )
         for user in self.ledger.list_active_users():
             if user.role == "assistant":
@@ -132,6 +137,12 @@ class TelegramBot:
             if self.ledger.get_setting(marker):
                 continue
             try:
+                if telegram_user_id == owner_id:
+                    await self.send_message(
+                        telegram_user_id,
+                        "Нижняя панель меню отключена — она больше не будет прыгать.",
+                        self.selection_keyboard(True),
+                    )
                 await self.send_message(telegram_user_id, text, keyboard)
             except (httpx.HTTPError, RuntimeError):
                 LOGGER.exception(
@@ -649,8 +660,13 @@ class TelegramBot:
                 "Не удалось обработать вопрос. Попробуйте сформулировать его ещё раз.",
             )
             return
-        for start in range(0, len(answer), 4000):
-            await self.send_message(chat_id, answer[start : start + 4000])
+        chunks = [answer[start : start + 4000] for start in range(0, len(answer), 4000)]
+        for index, chunk in enumerate(chunks):
+            await self.send_message(
+                chat_id,
+                chunk,
+                self.owner_home_keyboard() if index == len(chunks) - 1 else None,
+            )
 
     async def relay_owner_question_to_sender(
         self, chat_id: int, expense_id: int, question: str
@@ -838,16 +854,16 @@ class TelegramBot:
             await self.send_message(
                 chat_id,
                 "Готово: вы назначены владельцем семейной бухгалтерии. "
-                "Теперь отправьте фото чека или команду /help.",
-                self.selection_keyboard(True),
+                "Теперь можно сразу отправлять фотографии чеков.",
+                self.owner_home_keyboard(),
             )
             LOGGER.info("Owner registered: Telegram user %s", user_id)
             return
         if owner_id == user_id:
             await self.send_message(
                 chat_id,
-                "Семейный бухгалтер работает. Нажмите «Новый чек», чтобы добавить расход.",
-                self.selection_keyboard(True),
+                "Семейный бухгалтер работает. Чек можно сразу отправить через скрепку.",
+                self.owner_home_keyboard(),
             )
             return
         if payload.startswith("assistant_"):
@@ -1149,6 +1165,8 @@ class TelegramBot:
                 if driver and driver.role == "assistant"
                 else self.extract_beneficiary(caption) or pending_beneficiary
             )
+            if not beneficiary and self.is_owner(user_id):
+                beneficiary = "Личное"
             beneficiaries = [beneficiary or "Не распределено"]
 
         beneficiary_label = " + ".join(beneficiaries)
@@ -1192,7 +1210,7 @@ class TelegramBot:
             keyboard = (
                 self.beneficiary_keyboard(expense_id)
                 if beneficiaries == ["Не распределено"]
-                else None
+                else self.owner_home_keyboard()
             )
             await self.send_message(
                 chat_id,
