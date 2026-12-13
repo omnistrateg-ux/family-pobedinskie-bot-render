@@ -176,7 +176,7 @@ class TelegramBot:
         return {
             "inline_keyboard": [
                 [{"text": "📊 Итог за месяц", "callback_data": "owner:report:all:month"}],
-                [{"text": "🧾 Последние чеки", "callback_data": "owner:report:all:30d"}],
+                [{"text": "🧾 Последние чеки", "callback_data": "owner:receipts:all:30d"}],
                 [{"text": "👤 По отправителю", "callback_data": "owner:drivers"}],
                 [{"text": "📅 Другой период", "callback_data": "owner:period:all"}],
                 [{"text": "👩‍💼 Личный помощник", "callback_data": "owner:assistants"}],
@@ -363,6 +363,35 @@ class TelegramBot:
         )
         return {"inline_keyboard": rows}
 
+    async def send_owner_driver_overview(self, chat_id: int) -> None:
+        start, end, label = self.period_bounds("month")
+        drivers = [
+            user
+            for user in self.ledger.list_active_users()
+            if user.role == "driver"
+        ]
+        lines = ["👤 Расходы по отправителям", f"Период: {label}", ""]
+        if not drivers:
+            lines.append("Подключённых отправителей пока нет.")
+        for driver in drivers:
+            _, total, count = self.ledger.report(
+                start_iso=start.isoformat(timespec="seconds"),
+                end_iso=end.isoformat(timespec="seconds"),
+                telegram_user_id=driver.telegram_user_id,
+                limit=0,
+            )
+            lines.append(
+                f"{driver.display_name}: {total:,.2f} ₽ · чеков: {count}".replace(
+                    ",", " "
+                )
+            )
+        lines.append("\nНажмите имя, чтобы выбрать другой период или открыть чеки.")
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            self.owner_driver_keyboard(),
+        )
+
     @staticmethod
     def period_bounds(code: str) -> tuple[datetime, datetime, str]:
         now = datetime.now().astimezone()
@@ -523,6 +552,9 @@ class TelegramBot:
         start: datetime,
         end: datetime,
         period_label: str,
+        *,
+        show_receipts: bool = False,
+        period_code: str | None = None,
     ) -> None:
         driver_id = None if target == "all" else int(target)
         expenses, total, count = self.ledger.report(
@@ -539,7 +571,7 @@ class TelegramBot:
             f"Чеков: {count}",
             f"Итого: {total:,.2f} ₽".replace(",", " "),
         ]
-        if expenses:
+        if show_receipts and expenses:
             lines.append("\nПоследние чеки:")
             for expense in expenses:
                 created = datetime.fromisoformat(expense.created_at)
@@ -555,18 +587,31 @@ class TelegramBot:
                     f"{expense.beneficiary} · {amount} · "
                     f"{expense.note or expense.merchant or 'без описания'}"
                 )
-        else:
+        elif show_receipts:
             lines.append("\nЗа этот период подтверждённых чеков нет.")
 
-        receipt_rows = [
-            [
-                {
-                    "text": f"🧾 Открыть чек №{expense.id}",
-                    "callback_data": f"owner:receipt:{expense.id}",
-                }
-            ]
-            for expense in expenses[:10]
-        ]
+        receipt_rows = []
+        if show_receipts:
+            receipt_rows.extend(
+                [
+                    [
+                        {
+                            "text": f"🧾 Открыть чек №{expense.id}",
+                            "callback_data": f"owner:receipt:{expense.id}",
+                        }
+                    ]
+                    for expense in expenses[:10]
+                ]
+            )
+        elif count and period_code:
+            receipt_rows.append(
+                [
+                    {
+                        "text": "🧾 Показать чеки",
+                        "callback_data": f"owner:receipts:{target}:{period_code}",
+                    }
+                ]
+            )
         receipt_rows.extend(
             [
                 [
@@ -753,11 +798,7 @@ class TelegramBot:
             )
             return
         if data == "owner:drivers":
-            await self.send_message(
-                chat_id,
-                "Выберите водителя:",
-                self.owner_driver_keyboard(),
-            )
+            await self.send_owner_driver_overview(chat_id)
             return
         if data == "owner:assistants":
             assistants = [
@@ -800,7 +841,14 @@ class TelegramBot:
         if data.startswith("owner:driver:"):
             target = data.removeprefix("owner:driver:")
             start, end, label = self.period_bounds("month")
-            await self.send_owner_report(chat_id, target, start, end, label)
+            await self.send_owner_report(
+                chat_id,
+                target,
+                start,
+                end,
+                label,
+                period_code="month",
+            )
             return
         if data.startswith("owner:period:"):
             target = data.removeprefix("owner:period:")
@@ -810,10 +858,30 @@ class TelegramBot:
                 self.period_keyboard(target),
             )
             return
+        if data.startswith("owner:receipts:"):
+            _, _, target, period = data.split(":", 3)
+            start, end, label = self.period_bounds(period)
+            await self.send_owner_report(
+                chat_id,
+                target,
+                start,
+                end,
+                label,
+                show_receipts=True,
+                period_code=period,
+            )
+            return
         if data.startswith("owner:report:"):
             _, _, target, period = data.split(":", 3)
             start, end, label = self.period_bounds(period)
-            await self.send_owner_report(chat_id, target, start, end, label)
+            await self.send_owner_report(
+                chat_id,
+                target,
+                start,
+                end,
+                label,
+                period_code=period,
+            )
             return
         if data.startswith("owner:custom:"):
             target = data.removeprefix("owner:custom:")
