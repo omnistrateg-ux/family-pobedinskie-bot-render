@@ -439,6 +439,28 @@ class Ledger:
                 (beneficiary, expense_id),
             )
 
+    def recover_unallocated_receipts(self) -> list[Expense]:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE expenses
+                SET status = 'pending'
+                WHERE status = 'rejected'
+                  AND beneficiary = 'Не распределено'
+                  AND amount_kopecks IS NOT NULL
+                """
+            )
+            rows = connection.execute(
+                """
+                SELECT * FROM expenses
+                WHERE status = 'pending'
+                  AND beneficiary = 'Не распределено'
+                  AND amount_kopecks IS NOT NULL
+                ORDER BY id
+                """
+            ).fetchall()
+        return [self._expense_from_row(row) for row in rows]
+
     def update_recognition(
         self,
         expense_id: int,

@@ -92,6 +92,45 @@ def test_pending_beneficiary_can_be_consumed(tmp_path):
     assert ledger.get_setting(key) is None
 
 
+def test_pending_receipt_becomes_confirmed_after_beneficiary_choice(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    expense_id = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Не распределено",
+        amount=Decimal("6450"),
+        merchant="Пиццерия",
+        status="pending",
+    )
+
+    ledger.update_beneficiary(expense_id, "Вика")
+    expense = ledger.get_expense(expense_id)
+
+    assert expense is not None
+    assert expense.beneficiary == "Вика"
+    assert expense.status == "confirmed"
+
+
+def test_rejected_unallocated_receipt_is_recovered_for_follow_up(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    recoverable_id = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Не распределено",
+        amount=Decimal("6450"),
+        status="rejected",
+    )
+    ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Не распределено",
+        amount=None,
+        status="rejected",
+    )
+
+    recovered = ledger.recover_unallocated_receipts()
+
+    assert [expense.id for expense in recovered] == [recoverable_id]
+    assert ledger.get_expense(recoverable_id).status == "pending"
+
+
 def test_persistent_selection_keyboard():
     keyboard = TelegramBot.selection_keyboard()
     labels = [button["text"] for row in keyboard["keyboard"] for button in row]

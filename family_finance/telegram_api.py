@@ -152,6 +152,25 @@ class TelegramBot:
                 continue
             self.ledger.set_setting(marker, "sent")
 
+    async def prompt_unallocated_receipts(self) -> None:
+        for expense in self.ledger.recover_unallocated_receipts():
+            marker = f"pending_receipt_prompt:{expense.id}"
+            if self.ledger.get_setting(marker):
+                continue
+            try:
+                await self.send_message(
+                    expense.telegram_user_id,
+                    f"Чек №{expense.id} распознан. Выберите, куда его отнести:",
+                    self.beneficiary_keyboard(expense.id),
+                )
+            except (httpx.HTTPError, RuntimeError):
+                LOGGER.exception(
+                    "Could not request beneficiary for receipt %s",
+                    expense.id,
+                )
+                continue
+            self.ledger.set_setting(marker, "sent")
+
     @staticmethod
     def owner_panel_keyboard() -> dict[str, Any]:
         return {
@@ -1171,20 +1190,23 @@ class TelegramBot:
 
         beneficiary_label = " + ".join(beneficiaries)
         rejection_reasons: list[str] = []
-        if beneficiaries == ["Не распределено"]:
-            if driver and driver.role == "assistant":
-                rejection_reasons.append("не выбран раздел расхода")
-            else:
-                rejection_reasons.append(
-                    "не указан префикс Вика, Егор, Марик или Автотранспорт"
-                )
+        needs_beneficiary = beneficiaries == ["Не распределено"]
+        if needs_beneficiary and driver and driver.role == "assistant":
+            rejection_reasons.append("не выбран раздел расхода")
         if not is_receipt:
             rejection_reasons.append("на фотографии не найден кассовый чек")
         elif amount is None:
             rejection_reasons.append("не удалось прочитать итоговую сумму")
         if driver and driver.role == "assistant" and not note:
             rejection_reasons.append("не добавлено короткое описание расхода")
-        accepted = not rejection_reasons
+        accepted = not rejection_reasons and not needs_beneficiary
+        status = (
+            "confirmed"
+            if accepted
+            else "pending"
+            if needs_beneficiary and not rejection_reasons
+            else "rejected"
+        )
         receipt_group = f"{user_id}:{message['message_id']}"
         expense_id = self.ledger.add_expense(
             telegram_user_id=user_id,
@@ -1195,12 +1217,18 @@ class TelegramBot:
             note=note,
             receipt_path=str(local_path),
             receipt_group=receipt_group,
-            status="confirmed" if accepted else "rejected",
+            status=status,
         )
         if receipt_items:
             self.ledger.replace_receipt_items(expense_id, receipt_items)
         allocation_text = f"Отмечен: {beneficiary_label}"
-        status_text = "✅ Принято" if accepted else "❌ Не принято"
+        status_text = (
+            "✅ Принято"
+            if accepted
+            else "🟡 Ожидает выбора графы"
+            if status == "pending"
+            else "❌ Не принято"
+        )
         reason_text = (
             ""
             if accepted
@@ -1221,7 +1249,15 @@ class TelegramBot:
         else:
             await self.send_message(
                 chat_id,
-                f"{status_text}. Чек №{expense_id}.{reason_text}",
+                (
+                    f"{status_text}. Чек №{expense_id}.{reason_text}\n"
+                    "Куда отнести чек?"
+                    if status == "pending"
+                    else f"{status_text}. Чек №{expense_id}.{reason_text}"
+                ),
+                self.beneficiary_keyboard(expense_id)
+                if status == "pending"
+                else None,
             )
             owner_id = self.owner_id()
             if owner_id:
@@ -1404,7 +1440,27 @@ class TelegramBot:
                 show_alert=True,
             )
             return
-        self.ledger.update_beneficiary(int(expense_id_raw), beneficiary)
+        if beneficiary not in BENEFICIARIES:
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text="Не удалось выбрать графу",
+                show_alert=True,
+            )
+            return
+        expense_id = int(expense_id_raw)
+        expense = self.ledger.get_expense(expense_id)
+        if not expense or (
+            not self.is_owner(user_id) and expense.telegram_user_id != user_id
+        ):
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text="Этот чек недоступен",
+                show_alert=True,
+            )
+            return
+        self.ledger.update_beneficiary(expense_id, beneficiary)
         await self.api(
             "answerCallbackQuery",
             callback_query_id=callback["id"],
@@ -1415,6 +1471,15 @@ class TelegramBot:
             await self.send_message(
                 int(message["chat"]["id"]),
                 f"Чек №{expense_id_raw} записан: {beneficiary}.",
+            )
+        owner_id = self.owner_id()
+        if owner_id and owner_id != user_id:
+            sender = self.ledger.get_user(user_id)
+            await self.send_message(
+                owner_id,
+                f"Чек №{expense_id_raw} распределён: {beneficiary}.\n"
+                f"Отправитель: {sender.display_name if sender else user_id}.",
+                self.owner_home_keyboard(),
             )
 
     async def handle_update(self, update: dict[str, Any]) -> None:
@@ -1633,6 +1698,7 @@ class TelegramBot:
         LOGGER.info("Bot @%s started", self.username)
         await self.api("deleteWebhook", drop_pending_updates=False)
         await self.refresh_role_menus_once()
+        await self.prompt_unallocated_receipts()
         while True:
             try:
                 updates = await self.api(
