@@ -1155,16 +1155,28 @@ class Ledger:
 
     def assistant_balance(self, telegram_user_id: int) -> Decimal:
         with self.connect() as connection:
+            opening = connection.execute(
+                """
+                SELECT created_at, amount_kopecks
+                FROM cash_movements
+                WHERE telegram_user_id = ? AND status = 'confirmed'
+                  AND kind = 'opening_balance'
+                ORDER BY datetime(created_at) DESC, id DESC
+                LIMIT 1
+                """,
+                (telegram_user_id,),
+            ).fetchone()
+            opening_at = str(opening["created_at"]) if opening else None
+            opening_amount = int(opening["amount_kopecks"] or 0) if opening else 0
             incoming = connection.execute(
                 """
                 SELECT COALESCE(SUM(amount_kopecks), 0) AS total
                 FROM cash_movements
                 WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND kind IN (
-                      'opening_balance', 'transfer', 'accounting', 'refund_card'
-                  )
+                  AND kind IN ('transfer', 'accounting', 'refund_card')
+                  AND (? IS NULL OR datetime(created_at) >= datetime(?))
                 """,
-                (telegram_user_id,),
+                (telegram_user_id, opening_at, opening_at),
             ).fetchone()
             expenses = connection.execute(
                 """
@@ -1172,11 +1184,13 @@ class Ledger:
                 FROM expenses
                 WHERE telegram_user_id = ? AND status = 'confirmed'
                   AND amount_kopecks IS NOT NULL
+                  AND (? IS NULL OR datetime(created_at) >= datetime(?))
                 """,
-                (telegram_user_id,),
+                (telegram_user_id, opening_at, opening_at),
             ).fetchone()
         return (
-            Decimal(int(incoming["total"] or 0))
+            Decimal(opening_amount)
+            + Decimal(int(incoming["total"] or 0))
             - Decimal(int(expenses["total"] or 0))
         ) / 100
 

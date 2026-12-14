@@ -93,6 +93,13 @@ def test_pending_beneficiary_can_be_consumed(tmp_path):
     assert ledger.get_setting(key) is None
 
 
+def test_owner_beneficiary_selection_requires_an_exact_button_value():
+    assert TelegramBot.is_explicit_beneficiary_selection("Вика") is True
+    assert TelegramBot.is_explicit_beneficiary_selection("Автотранспорт") is True
+    assert TelegramBot.is_explicit_beneficiary_selection("Почему у Вики такой расход?") is False
+    assert TelegramBot.is_explicit_beneficiary_selection("Машина опять дорого обошлась") is False
+
+
 def test_pending_receipt_becomes_confirmed_after_beneficiary_choice(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite3")
     expense_id = ledger.add_expense(
@@ -597,6 +604,50 @@ def test_assistant_balance_and_partial_refund(tmp_path):
     assert expense.refunded == Decimal("1000")
     assert expense.net_amount == Decimal("2000")
     assert ledger.assistant_balance(444) == Decimal("13000")
+
+
+def test_assistant_balance_starts_from_latest_opening_snapshot(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=444,
+        role="assistant",
+        display_name="Помощник",
+        beneficiary=None,
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="accounting",
+        amount=Decimal("1000"),
+        created_at="2026-11-01T12:00:00+03:00",
+    )
+    ledger.add_expense(
+        telegram_user_id=444,
+        beneficiary="Семья",
+        amount=Decimal("750"),
+        status="confirmed",
+        created_at="2026-11-15T12:00:00+03:00",
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="opening_balance",
+        amount=Decimal("250"),
+        created_at="2026-12-01T12:00:00+03:00",
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=444,
+        kind="transfer",
+        amount=Decimal("1000"),
+        created_at="2026-12-01T12:00:00+03:00",
+    )
+    ledger.add_expense(
+        telegram_user_id=444,
+        beneficiary="Семья",
+        amount=Decimal("200"),
+        status="confirmed",
+        created_at="2026-12-01T12:00:00+03:00",
+    )
+
+    assert ledger.assistant_balance(444) == Decimal("1050")
 
 
 def test_owner_question_context_includes_assistant_cash_movements(tmp_path):

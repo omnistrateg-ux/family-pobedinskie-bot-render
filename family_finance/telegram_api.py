@@ -323,6 +323,10 @@ class TelegramBot:
         return matches[0] if len(matches) == 1 else None
 
     @staticmethod
+    def is_explicit_beneficiary_selection(text: str) -> bool:
+        return text.strip() in BENEFICIARIES
+
+    @staticmethod
     def extract_children(caption: str) -> list[str]:
         normalized = caption.lower().replace("ё", "е")
         aliases = {
@@ -2427,7 +2431,12 @@ class TelegramBot:
                 "Выберите детей, к которым относится следующий чек:",
                 self.children_keyboard(),
             )
-        elif beneficiary := self.extract_beneficiary(text):
+        elif beneficiary := (
+            self.extract_beneficiary(text)
+            if not self.is_owner(user_id)
+            or self.is_explicit_beneficiary_selection(text)
+            else None
+        ):
             self.ledger.delete_setting(f"pending_children:{user_id}")
             if beneficiary == "Автотранспорт":
                 self.ledger.delete_setting(f"pending_beneficiary:{user_id}")
@@ -2442,6 +2451,12 @@ class TelegramBot:
                     self.keyboard_for(user_id),
                 )
         elif self.is_owner(user_id) and text.strip():
+            # A normal owner message is a question or instruction, not a command
+            # to classify the next receipt. Clear any selection left from an
+            # earlier unfinished flow so it cannot affect a later photo.
+            self.ledger.delete_setting(f"pending_beneficiary:{user_id}")
+            self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.delete_setting(f"pending_vehicle:{user_id}")
             receipt_id = self.referenced_receipt_id(message)
             if receipt_id is None and self.asks_about_receipt_problem(text):
                 recent_receipt = self.ledger.get_setting("last_owner_receipt_id")
