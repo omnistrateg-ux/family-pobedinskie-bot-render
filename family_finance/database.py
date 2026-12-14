@@ -18,6 +18,7 @@ class Expense:
     merchant: str | None
     category: str | None
     vehicle: str | None
+    payment_method: str | None
     note: str | None
     receipt_path: str | None
     receipt_group: str | None
@@ -88,6 +89,7 @@ class Ledger:
                     merchant TEXT,
                     category TEXT,
                     vehicle TEXT,
+                    payment_method TEXT,
                     note TEXT,
                     receipt_path TEXT,
                     receipt_group TEXT,
@@ -167,6 +169,8 @@ class Ledger:
                 connection.execute("ALTER TABLE expenses ADD COLUMN note TEXT")
             if "vehicle" not in expense_columns:
                 connection.execute("ALTER TABLE expenses ADD COLUMN vehicle TEXT")
+            if "payment_method" not in expense_columns:
+                connection.execute("ALTER TABLE expenses ADD COLUMN payment_method TEXT")
             invite_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(invites)").fetchall()
@@ -344,6 +348,7 @@ class Ledger:
         merchant: str | None = None,
         category: str | None = None,
         vehicle: str | None = None,
+        payment_method: str | None = None,
         note: str | None = None,
         receipt_path: str | None = None,
         receipt_group: str | None = None,
@@ -357,8 +362,9 @@ class Ledger:
                 """
                 INSERT INTO expenses(
                     created_at, telegram_user_id, beneficiary, amount_kopecks,
-                    merchant, category, vehicle, note, receipt_path, receipt_group, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    merchant, category, vehicle, payment_method,
+                    note, receipt_path, receipt_group, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     created_at
@@ -369,6 +375,7 @@ class Ledger:
                     merchant,
                     category,
                     vehicle,
+                    payment_method,
                     note,
                     receipt_path,
                     receipt_group,
@@ -438,7 +445,13 @@ class Ledger:
                 SET beneficiary = ?,
                     status = CASE
                         WHEN amount_kopecks IS NOT NULL
-                         AND (? != 'Автотранспорт' OR vehicle IS NOT NULL)
+                         AND (
+                            ? != 'Автотранспорт'
+                            OR (
+                                vehicle IS NOT NULL
+                                AND (vehicle != 'Mercedes' OR payment_method IS NOT NULL)
+                            )
+                         )
                         THEN 'confirmed'
                         WHEN amount_kopecks IS NOT NULL THEN 'pending'
                         ELSE 'rejected'
@@ -454,15 +467,64 @@ class Ledger:
                 """
                 UPDATE expenses
                 SET vehicle = ?,
+                    payment_method = CASE
+                        WHEN ? != 'Mercedes' THEN COALESCE(payment_method, 'personal')
+                        ELSE payment_method
+                    END,
                     status = CASE
                         WHEN amount_kopecks IS NOT NULL
-                         AND beneficiary != 'Не распределено' THEN 'confirmed'
+                         AND beneficiary != 'Не распределено'
+                         AND (? != 'Mercedes' OR payment_method IS NOT NULL)
+                        THEN 'confirmed'
+                        WHEN amount_kopecks IS NOT NULL THEN 'pending'
                         ELSE status
                     END
                 WHERE id = ?
                 """,
-                (vehicle, expense_id),
+                (vehicle, vehicle, vehicle, expense_id),
             )
+
+    def update_payment_method(self, expense_id: int, payment_method: str) -> None:
+        if payment_method not in {"personal", "company_contract"}:
+            raise ValueError("Unknown payment method")
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE expenses
+                SET payment_method = ?,
+                    status = CASE
+                        WHEN amount_kopecks IS NOT NULL
+                         AND beneficiary != 'Не распределено'
+                         AND vehicle IS NOT NULL THEN 'confirmed'
+                        ELSE status
+                    END
+                WHERE id = ?
+                """,
+                (payment_method, expense_id),
+            )
+
+    def company_contract_report(
+        self, *, start_iso: str, end_iso: str
+    ) -> tuple[list[Expense], Decimal]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM expenses
+                WHERE status = 'confirmed'
+                  AND payment_method = 'company_contract'
+                  AND vehicle = 'Mercedes'
+                  AND datetime(created_at) >= datetime(?)
+                  AND datetime(created_at) < datetime(?)
+                ORDER BY created_at, id
+                """,
+                (start_iso, end_iso),
+            ).fetchall()
+        expenses = [self._expense_from_row(row) for row in rows]
+        total = sum(
+            (expense.net_amount or Decimal("0") for expense in expenses),
+            Decimal("0"),
+        )
+        return expenses, total
 
     def recover_unallocated_receipts(self) -> list[Expense]:
         with self.connect() as connection:
@@ -642,6 +704,7 @@ class Ledger:
                         "merchant": expense.merchant,
                         "category": expense.category,
                         "vehicle": expense.vehicle,
+                        "payment_method": expense.payment_method,
                         "note": expense.note,
                         "items": [
                             {
@@ -710,6 +773,7 @@ class Ledger:
                 FROM expenses
                 WHERE substr(created_at, 1, 7) = ? AND status = 'confirmed'
                   AND amount_kopecks - refunded_kopecks > 0
+                  AND COALESCE(payment_method, 'personal') != 'company_contract'
                 GROUP BY beneficiary
                 ORDER BY beneficiary
                 """,
@@ -736,6 +800,9 @@ class Ledger:
             merchant=str(row["merchant"]) if row["merchant"] else None,
             category=str(row["category"]) if row["category"] else None,
             vehicle=str(row["vehicle"]) if row["vehicle"] else None,
+            payment_method=(
+                str(row["payment_method"]) if row["payment_method"] else None
+            ),
             note=str(row["note"]) if row["note"] else None,
             receipt_path=str(row["receipt_path"]) if row["receipt_path"] else None,
             receipt_group=str(row["receipt_group"]) if row["receipt_group"] else None,
@@ -757,6 +824,7 @@ class Ledger:
             "datetime(created_at) < datetime(?)",
             "status = 'confirmed'",
             "amount_kopecks - refunded_kopecks > 0",
+            "COALESCE(payment_method, 'personal') != 'company_contract'",
         ]
         params: list[object] = [start_iso, end_iso]
         if telegram_user_id is not None:
@@ -805,6 +873,7 @@ class Ledger:
                 WHERE telegram_user_id = ? AND status = 'confirmed'
                   AND amount_kopecks IS NOT NULL
                   AND amount_kopecks - refunded_kopecks > 0
+                  AND COALESCE(payment_method, 'personal') != 'company_contract'
                 ORDER BY created_at DESC, id DESC LIMIT ?
                 """,
                 (telegram_user_id, limit),

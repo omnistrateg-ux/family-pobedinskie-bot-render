@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import logging
 import re
 from datetime import datetime, timedelta
@@ -181,6 +183,12 @@ class TelegramBot:
                 [{"text": "📊 Итог за месяц", "callback_data": "owner:report:all:month"}],
                 [{"text": "🧾 Последние чеки", "callback_data": "owner:receipts:all:30d"}],
                 [{"text": "👤 По отправителю", "callback_data": "owner:drivers"}],
+                [
+                    {
+                        "text": "🏢 Безнал Mercedes",
+                        "callback_data": "owner:company_mercedes",
+                    }
+                ],
                 [{"text": "📅 Другой период", "callback_data": "owner:period:all"}],
                 [{"text": "👩‍💼 Личный помощник", "callback_data": "owner:assistants"}],
             ]
@@ -263,6 +271,26 @@ class TelegramBot:
         }
 
     @staticmethod
+    def payment_method_keyboard(expense_id: int | None = None) -> dict[str, Any]:
+        prefix = "payment" if expense_id is None else f"receipt_payment:{expense_id}"
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "💳 Личная оплата",
+                        "callback_data": f"{prefix}:personal",
+                    }
+                ],
+                [
+                    {
+                        "text": "🏢 Безнал по договору",
+                        "callback_data": f"{prefix}:company_contract",
+                    }
+                ],
+            ]
+        }
+
+    @staticmethod
     def extract_beneficiary(caption: str) -> str | None:
         normalized = caption.lower().replace("ё", "е")
         aliases = {
@@ -320,6 +348,21 @@ class TelegramBot:
         return matches[0] if len(matches) == 1 else None
 
     @staticmethod
+    def extract_payment_method(text: str) -> str | None:
+        normalized = text.lower().replace("ё", "е")
+        if any(
+            phrase in normalized
+            for phrase in ("безнал", "по договору", "оплата компании")
+        ):
+            return "company_contract"
+        if any(
+            phrase in normalized
+            for phrase in ("личная оплата", "оплачено лично", "с карты")
+        ):
+            return "personal"
+        return None
+
+    @staticmethod
     def display_name(message: dict[str, Any]) -> str:
         sender = message.get("from", {})
         name = " ".join(
@@ -350,6 +393,21 @@ class TelegramBot:
         if reply_markup:
             payload["reply_markup"] = reply_markup
         await self.api("sendPhoto", **payload)
+
+    async def send_document_bytes(
+        self, chat_id: int, filename: str, content: bytes, caption: str
+    ) -> None:
+        response = await self.client.post(
+            f"{self.base_url}/sendDocument",
+            data={"chat_id": str(chat_id), "caption": caption[:1024]},
+            files={"document": (filename, io.BytesIO(content), "text/csv")},
+        )
+        response.raise_for_status()
+        body = response.json()
+        if not body.get("ok"):
+            raise RuntimeError(
+                f"Telegram API error in sendDocument: {body.get('description')}"
+            )
 
     @staticmethod
     def receipt_actions_keyboard(expense_id: int) -> dict[str, Any]:
@@ -725,6 +783,13 @@ class TelegramBot:
         )
         if expense.vehicle:
             caption += f"\nАвтомобиль: {expense.vehicle}"
+        if expense.payment_method:
+            payment_label = (
+                "Безнал по договору"
+                if expense.payment_method == "company_contract"
+                else "Личная оплата"
+            )
+            caption += f"\nОплата: {payment_label}"
         if expense.note:
             caption += f"\nОписание: {expense.note}"
         items = self.ledger.receipt_items(expense.id)
@@ -749,6 +814,55 @@ class TelegramBot:
             chat_id,
             f"Что сделать с чеком №{expense.id}?",
             self.receipt_actions_keyboard(expense.id),
+        )
+
+    async def send_company_mercedes_report(self, chat_id: int) -> None:
+        start, end, label = self.period_bounds("month")
+        expenses, total = self.ledger.company_contract_report(
+            start_iso=start.isoformat(timespec="seconds"),
+            end_iso=end.isoformat(timespec="seconds"),
+        )
+        if not expenses:
+            await self.send_message(
+                chat_id,
+                f"За {label} безналичных чеков Mercedes нет.",
+                self.owner_home_keyboard(),
+            )
+            return
+
+        output = io.StringIO()
+        writer = csv.writer(output, delimiter=";")
+        writer.writerow(
+            ["Дата", "Чек №", "Сумма", "Магазин", "Отправитель", "Автомобиль", "Описание"]
+        )
+        for expense in expenses:
+            created = datetime.fromisoformat(expense.created_at)
+            writer.writerow(
+                [
+                    created.strftime("%d.%m.%Y"),
+                    expense.id,
+                    f"{expense.net_amount or Decimal('0'):.2f}",
+                    expense.merchant or "",
+                    self.owner_target_name(str(expense.telegram_user_id)),
+                    expense.vehicle or "",
+                    expense.note or "",
+                ]
+            )
+        content = ("\ufeff" + output.getvalue()).encode("utf-8")
+        await self.send_document_bytes(
+            chat_id,
+            f"mercedes_beznal_{start:%Y-%m}.csv",
+            content,
+            (
+                f"Безнал Mercedes за {label}\n"
+                f"Чеков: {len(expenses)}\n"
+                f"Итого: {total:,.2f} ₽"
+            ).replace(",", " "),
+        )
+        await self.send_message(
+            chat_id,
+            "Файл можно переслать в бухгалтерию для сверки.",
+            self.owner_home_keyboard(),
         )
 
     @staticmethod
@@ -929,6 +1043,9 @@ class TelegramBot:
         await self.api("answerCallbackQuery", callback_query_id=callback["id"])
         if data == "owner:panel":
             await self.send_owner_panel(chat_id)
+            return
+        if data == "owner:company_mercedes":
+            await self.send_company_mercedes_report(chat_id)
             return
         if data == "owner:ask":
             self.ledger.set_setting(f"pending_owner_question:{self.owner_id()}", "all")
@@ -1396,13 +1513,17 @@ class TelegramBot:
         pending_key = f"pending_beneficiary:{user_id}"
         pending_children_key = f"pending_children:{user_id}"
         pending_vehicle_key = f"pending_vehicle:{user_id}"
+        pending_payment_key = f"pending_payment_method:{user_id}"
         pending_beneficiary = self.ledger.get_setting(pending_key)
         pending_children_raw = self.ledger.get_setting(pending_children_key)
         pending_vehicle = self.ledger.get_setting(pending_vehicle_key)
+        pending_payment = self.ledger.get_setting(pending_payment_key)
         self.ledger.delete_setting(pending_key)
         self.ledger.delete_setting(pending_children_key)
         self.ledger.delete_setting(pending_vehicle_key)
+        self.ledger.delete_setting(pending_payment_key)
         caption_vehicle = self.extract_vehicle(caption)
+        caption_payment = self.extract_payment_method(caption)
 
         if len(caption_children) >= 2:
             beneficiaries = caption_children
@@ -1430,9 +1551,17 @@ class TelegramBot:
             if beneficiary_label == "Автотранспорт"
             else None
         )
+        payment_method = None
+        if beneficiary_label == "Автотранспорт" and vehicle:
+            payment_method = (
+                caption_payment or pending_payment
+                if vehicle == "Mercedes"
+                else "personal"
+            )
         rejection_reasons: list[str] = []
         needs_beneficiary = beneficiaries == ["Не распределено"]
         needs_vehicle = beneficiary_label == "Автотранспорт" and not vehicle
+        needs_payment = vehicle == "Mercedes" and not payment_method
         if needs_beneficiary and driver and driver.role == "assistant":
             rejection_reasons.append("не выбран раздел расхода")
         if not is_receipt:
@@ -1441,12 +1570,18 @@ class TelegramBot:
             rejection_reasons.append("не удалось прочитать итоговую сумму")
         if driver and driver.role == "assistant" and not note:
             rejection_reasons.append("не добавлено короткое описание расхода")
-        accepted = not rejection_reasons and not needs_beneficiary and not needs_vehicle
+        accepted = (
+            not rejection_reasons
+            and not needs_beneficiary
+            and not needs_vehicle
+            and not needs_payment
+        )
         status = (
             "confirmed"
             if accepted
             else "pending"
-            if (needs_beneficiary or needs_vehicle) and not rejection_reasons
+            if (needs_beneficiary or needs_vehicle or needs_payment)
+            and not rejection_reasons
             else "rejected"
         )
         receipt_group = f"{user_id}:{message['message_id']}"
@@ -1457,6 +1592,7 @@ class TelegramBot:
             merchant=merchant,
             category=category,
             vehicle=vehicle,
+            payment_method=payment_method,
             note=note,
             receipt_path=str(local_path),
             receipt_group=receipt_group,
@@ -1467,6 +1603,10 @@ class TelegramBot:
         allocation_text = f"Отмечен: {beneficiary_label}"
         if vehicle:
             allocation_text += f" · {vehicle}"
+        if payment_method == "company_contract":
+            allocation_text += " · Безнал по договору"
+        elif payment_method == "personal":
+            allocation_text += " · Личная оплата"
         status_text = (
             "✅ Принято"
             if accepted
@@ -1485,6 +1625,8 @@ class TelegramBot:
                 if beneficiaries == ["Не распределено"]
                 else self.vehicle_keyboard(expense_id)
                 if needs_vehicle
+                else self.payment_method_keyboard(expense_id)
+                if needs_payment
                 else self.owner_home_keyboard()
             )
             await self.send_message(
@@ -1496,7 +1638,7 @@ class TelegramBot:
         else:
             driver_text = (
                 f"{status_text}. Чек №{expense_id}.{reason_text}\n"
-                f"{'Какой автомобиль?' if needs_vehicle else 'Куда отнести чек?'}"
+                f"{'Как оплачен Mercedes?' if needs_payment else 'Какой автомобиль?' if needs_vehicle else 'Куда отнести чек?'}"
                 if status == "pending"
                 else f"{status_text}. Чек №{expense_id}.{reason_text}"
             )
@@ -1505,6 +1647,8 @@ class TelegramBot:
                 driver_text,
                 self.vehicle_keyboard(expense_id)
                 if needs_vehicle
+                else self.payment_method_keyboard(expense_id)
+                if needs_payment
                 else self.beneficiary_keyboard(expense_id)
                 if status == "pending"
                 else None,
@@ -1562,6 +1706,7 @@ class TelegramBot:
                 return
             self.ledger.delete_setting(f"pending_children:{user_id}")
             self.ledger.delete_setting(f"pending_vehicle:{user_id}")
+            self.ledger.delete_setting(f"pending_payment_method:{user_id}")
             if beneficiary == "Автотранспорт":
                 await self.api(
                     "answerCallbackQuery",
@@ -1614,9 +1759,50 @@ class TelegramBot:
                 callback_query_id=callback["id"],
                 text=f"Выбрано: {vehicle}",
             )
+            if vehicle == "Mercedes":
+                await self.send_message(
+                    int(callback["message"]["chat"]["id"]),
+                    "Как оплачена мойка Mercedes?",
+                    self.payment_method_keyboard(),
+                )
+                return
+            self.ledger.set_setting(f"pending_payment_method:{user_id}", "personal")
             await self.send_message(
                 int(callback["message"]["chat"]["id"]),
                 f"Автотранспорт · {vehicle}. Теперь отправьте фото чека.",
+                self.keyboard_for(user_id),
+            )
+            return
+        if data.startswith("payment:"):
+            if not self.is_allowed(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Нет доступа",
+                    show_alert=True,
+                )
+                return
+            payment_method = data.removeprefix("payment:")
+            if payment_method not in {"personal", "company_contract"}:
+                return
+            self.ledger.set_setting(f"pending_beneficiary:{user_id}", "Автотранспорт")
+            self.ledger.set_setting(f"pending_vehicle:{user_id}", "Mercedes")
+            self.ledger.set_setting(
+                f"pending_payment_method:{user_id}", payment_method
+            )
+            label = (
+                "Безнал по договору"
+                if payment_method == "company_contract"
+                else "Личная оплата"
+            )
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Выбрано: {label}",
+            )
+            await self.send_message(
+                int(callback["message"]["chat"]["id"]),
+                f"Mercedes · {label}. Теперь отправьте фото чека.",
                 self.keyboard_for(user_id),
             )
             return
@@ -1656,6 +1842,13 @@ class TelegramBot:
                 callback_query_id=callback["id"],
                 text=f"Записано: {vehicle}",
             )
+            if vehicle == "Mercedes":
+                await self.send_message(
+                    int(callback["message"]["chat"]["id"]),
+                    f"Чек №{expense_id}: как оплачена мойка Mercedes?",
+                    self.payment_method_keyboard(expense_id),
+                )
+                return
             await self.send_message(
                 int(callback["message"]["chat"]["id"]),
                 f"Чек №{expense_id} записан: Автотранспорт · {vehicle}.",
@@ -1667,6 +1860,60 @@ class TelegramBot:
                     owner_id,
                     f"Чек №{expense_id} распределён: Автотранспорт · {vehicle}.\n"
                     f"Отправитель: {sender.display_name if sender else user_id}.",
+                    self.owner_home_keyboard(),
+                )
+            return
+        if data.startswith("receipt_payment:"):
+            if not self.is_allowed(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Нет доступа",
+                    show_alert=True,
+                )
+                return
+            _, expense_id_raw, payment_method = data.split(":", 2)
+            if payment_method not in {"personal", "company_contract"}:
+                return
+            expense_id = int(expense_id_raw)
+            expense = self.ledger.get_expense(expense_id)
+            if not expense or expense.vehicle != "Mercedes" or (
+                not self.is_owner(user_id) and expense.telegram_user_id != user_id
+            ):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Этот чек недоступен",
+                    show_alert=True,
+                )
+                return
+            self.ledger.update_payment_method(expense_id, payment_method)
+            label = (
+                "Безнал по договору"
+                if payment_method == "company_contract"
+                else "Личная оплата"
+            )
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Записано: {label}",
+            )
+            await self.send_message(
+                int(callback["message"]["chat"]["id"]),
+                f"✅ Принято. Чек №{expense_id}: Mercedes · {label}.",
+            )
+            owner_id = self.owner_id()
+            if owner_id and owner_id != user_id:
+                sender = self.ledger.get_user(user_id)
+                extra = (
+                    "\nЧек попадёт в месячную выгрузку для бухгалтерии."
+                    if payment_method == "company_contract"
+                    else ""
+                )
+                await self.send_message(
+                    owner_id,
+                    f"Чек №{expense_id}: Mercedes · {label}.\n"
+                    f"Отправитель: {sender.display_name if sender else user_id}.{extra}",
                     self.owner_home_keyboard(),
                 )
             return

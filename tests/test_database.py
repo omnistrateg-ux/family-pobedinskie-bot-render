@@ -195,6 +195,17 @@ def test_vehicle_choices_and_caption_aliases():
     assert TelegramBot.extract_vehicle("мойка бусика") == "Бусик"
 
 
+def test_mercedes_payment_choices_and_caption_aliases():
+    keyboard = TelegramBot.payment_method_keyboard()
+    labels = [
+        button["text"] for row in keyboard["inline_keyboard"] for button in row
+    ]
+
+    assert labels == ["💳 Личная оплата", "🏢 Безнал по договору"]
+    assert TelegramBot.extract_payment_method("Мойка Mercedes, безнал") == "company_contract"
+    assert TelegramBot.extract_payment_method("Оплачено лично") == "personal"
+
+
 def test_autotransport_receipt_waits_for_vehicle(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite3")
     expense_id = ledger.add_expense(
@@ -215,6 +226,48 @@ def test_autotransport_receipt_waits_for_vehicle(tmp_path):
     assert confirmed.status == "confirmed"
     assert confirmed.vehicle == "Tank"
     assert ledger.finance_question_context(receipt_id=expense_id)[0]["vehicle"] == "Tank"
+
+
+def test_mercedes_receipt_waits_for_payment_and_company_cost_is_separate(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    company_id = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Автотранспорт",
+        amount=Decimal("2500"),
+        category="автотранспорт",
+        status="pending",
+        created_at="2026-12-10T12:00:00+03:00",
+    )
+    ledger.update_vehicle(company_id, "Mercedes")
+    assert ledger.get_expense(company_id).status == "pending"
+
+    ledger.update_payment_method(company_id, "company_contract")
+    company = ledger.get_expense(company_id)
+    assert company.status == "confirmed"
+    assert company.payment_method == "company_contract"
+
+    ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Автотранспорт",
+        amount=Decimal("1000"),
+        category="автотранспорт",
+        vehicle="Mercedes",
+        payment_method="personal",
+        status="confirmed",
+        created_at="2026-12-11T12:00:00+03:00",
+    )
+    _, family_total, family_count = ledger.report(
+        start_iso="2026-12-01T00:00:00+03:00",
+        end_iso="2027-01-01T00:00:00+03:00",
+    )
+    company_rows, company_total = ledger.company_contract_report(
+        start_iso="2026-12-01T00:00:00+03:00",
+        end_iso="2027-01-01T00:00:00+03:00",
+    )
+    assert family_total == Decimal("1000")
+    assert family_count == 1
+    assert [row.id for row in company_rows] == [company_id]
+    assert company_total == Decimal("2500")
 
 
 def test_receipt_items_are_available_to_owner_questions(tmp_path):
