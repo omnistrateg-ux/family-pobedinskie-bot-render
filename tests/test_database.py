@@ -349,6 +349,43 @@ def test_rejected_receipt_keeps_exact_reason(tmp_path):
     assert expense.rejection_reason == "не удалось прочитать итоговую сумму"
 
 
+def test_owner_messages_are_remembered_and_included_in_context(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.add_owner_message(
+        telegram_user_id=1,
+        text="У нас банковские слипы тоже считаются чеками",
+        is_instruction=True,
+    )
+    ledger.add_owner_message(
+        telegram_user_id=1,
+        text="Сколько было за месяц?",
+    )
+
+    memory = ledger.owner_message_context()
+    context = ledger.finance_question_context()
+
+    assert [row["text"] for row in memory] == [
+        "У нас банковские слипы тоже считаются чеками",
+        "Сколько было за месяц?",
+    ]
+    assert ledger.owner_instructions() == [
+        "У нас банковские слипы тоже считаются чеками"
+    ]
+    assert [row["record_type"] for row in context] == [
+        "owner_message",
+        "owner_message",
+    ]
+
+
+def test_owner_memory_skips_buttons_and_detects_rules():
+    assert TelegramBot.should_remember_owner_text("📊 Расходы") is False
+    assert TelegramBot.should_remember_owner_text("Это был чек Александра") is True
+    assert TelegramBot.owner_text_is_instruction(
+        "У нас банковские слипы тоже считаются чеками"
+    ) is True
+    assert TelegramBot.owner_text_is_instruction("Сколько было за месяц?") is False
+
+
 def test_today_question_uses_moscow_calendar_date():
     now_utc = datetime(2026, 12, 13, 22, 30, tzinfo=timezone.utc)
     start, end, label = TelegramBot.question_period_bounds(

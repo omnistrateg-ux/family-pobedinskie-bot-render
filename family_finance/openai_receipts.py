@@ -38,10 +38,21 @@ def _decimal_or_none(value: object) -> Decimal | None:
 
 
 async def recognize_receipt(
-    image_path: Path, *, api_key: str, model: str
+    image_path: Path,
+    *,
+    api_key: str,
+    model: str,
+    owner_instructions: list[str] | None = None,
 ) -> ReceiptData:
     encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
     mime = "image/jpeg" if image_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+    remembered_rules = ""
+    if owner_instructions:
+        rules = "\n".join(f"- {rule[:500]}" for rule in owner_instructions[-50:])
+        remembered_rules = (
+            "\n\nПостоянные уточнения владельца. Учитывай их, если они "
+            f"относятся к документу; более новое правило важнее:\n{rules}"
+        )
     payload = {
         "model": model,
         "input": [
@@ -73,6 +84,7 @@ async def recognize_receipt(
                             "платёжные строки повторяют одну сумму, это дополнительное "
                             "подтверждение итоговой суммы. Ремонт и обслуживание автомобиля "
                             "относи к категории «автотранспорт»."
+                            + remembered_rules
                         ),
                     },
                     {
@@ -162,6 +174,10 @@ async def answer_finance_question(
                             "товаров суммируй quantity. Если quantity не распознано, прямо "
                             "скажи, что точное количество определить нельзя. Не выдумывай "
                             "товары, суммы, даты или магазины. Денежные суммы указывай в рублях. "
+                            "Записи record_type=owner_message — это предыдущие сообщения "
+                            "и уточнения владельца. Используй их как память диалога; "
+                            "сообщения с is_instruction=true — устойчивые правила. Более новое "
+                            "уточнение владельца имеет приоритет над старым. "
                             "Записи record_type=cash_movement — это движения денег помощника: "
                             "transfer — перевод владельца, accounting — деньги из бухгалтерии, "
                             "refund_card — возврат на карту, opening_balance — начальный остаток. "

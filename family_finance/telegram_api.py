@@ -959,6 +959,45 @@ class TelegramBot:
             )
         )
 
+    @staticmethod
+    def should_remember_owner_text(text: str) -> bool:
+        value = text.strip()
+        ignored = {
+            "📊 Кабинет владельца",
+            "🧾 Новый чек",
+            "📊 Расходы",
+            "💬 Вопрос",
+            "💬 Спросить бухгалтера",
+            "ℙ️ Помощь",
+            "Несколько детей",
+            *BENEFICIARIES,
+            *VEHICLES,
+            *ASSISTANT_CATEGORIES,
+        }
+        return bool(value) and not value.startswith("/") and value not in ignored
+
+    @staticmethod
+    def owner_text_is_instruction(text: str) -> bool:
+        normalized = text.lower().replace("ё", "е").strip()
+        if normalized.endswith("?"):
+            return False
+        markers = (
+            "запомни",
+            "учти",
+            "в дальнейшем",
+            "должен",
+            "должна",
+            "нужно",
+            "не надо",
+            "неправильно",
+            "правильно",
+            "это все",
+            "у нас",
+            "если ",
+            "когда ",
+        )
+        return len(normalized) >= 8 and any(marker in normalized for marker in markers)
+
     async def explain_receipt_status(self, chat_id: int, expense: Expense) -> None:
         sender = self.ledger.get_user(expense.telegram_user_id)
         sender_name = sender.display_name if sender else str(expense.telegram_user_id)
@@ -1519,6 +1558,7 @@ class TelegramBot:
                     local_path,
                     api_key=self.settings.openai_api_key,
                     model=self.settings.openai_model,
+                    owner_instructions=self.ledger.owner_instructions(),
                 )
                 amount = receipt.amount
                 merchant = receipt.merchant
@@ -2160,6 +2200,13 @@ class TelegramBot:
             return
         chat_id = int(message["chat"]["id"])
         user = self.ledger.get_user(user_id)
+        if self.is_owner(user_id) and self.should_remember_owner_text(text):
+            self.ledger.add_owner_message(
+                telegram_user_id=user_id,
+                text=text,
+                receipt_id=self.referenced_receipt_id(message),
+                is_instruction=self.owner_text_is_instruction(text),
+            )
         pending_sender_answer = self.ledger.get_setting(
             f"pending_sender_answer:{user_id}"
         )

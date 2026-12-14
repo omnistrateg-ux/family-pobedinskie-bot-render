@@ -148,12 +148,24 @@ class Ledger:
                     imported_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS owner_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    telegram_user_id INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    receipt_id INTEGER,
+                    is_instruction INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY(receipt_id) REFERENCES expenses(id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_expenses_created_at
                     ON expenses(created_at);
                 CREATE INDEX IF NOT EXISTS idx_expenses_beneficiary
                     ON expenses(beneficiary);
                 CREATE INDEX IF NOT EXISTS idx_receipt_items_expense
                     ON receipt_items(expense_id);
+                CREATE INDEX IF NOT EXISTS idx_owner_messages_created_at
+                    ON owner_messages(created_at);
                 """
             )
             expense_columns = {
@@ -342,6 +354,66 @@ class Ledger:
     def delete_setting(self, key: str) -> None:
         with self.connect() as connection:
             connection.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    def add_owner_message(
+        self,
+        *,
+        telegram_user_id: int,
+        text: str,
+        receipt_id: int | None = None,
+        is_instruction: bool = False,
+        created_at: str | None = None,
+    ) -> int:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO owner_messages(
+                    created_at, telegram_user_id, text, receipt_id, is_instruction
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    created_at
+                    or datetime.now().astimezone().isoformat(timespec="seconds"),
+                    telegram_user_id,
+                    text.strip(),
+                    receipt_id,
+                    int(is_instruction),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def owner_message_context(self, limit: int = 100) -> list[dict[str, object]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, created_at, telegram_user_id, text, receipt_id, is_instruction
+                FROM owner_messages ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "record_type": "owner_message",
+                "message_id": int(row["id"]),
+                "created_at": str(row["created_at"]),
+                "text": str(row["text"]),
+                "receipt_id": int(row["receipt_id"]) if row["receipt_id"] else None,
+                "is_instruction": bool(row["is_instruction"]),
+            }
+            for row in reversed(rows)
+        ]
+
+    def owner_instructions(self, limit: int = 50) -> list[str]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT text FROM owner_messages
+                WHERE is_instruction = 1 AND receipt_id IS NULL
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(row["text"]) for row in reversed(rows)]
 
     def add_expense(
         self,
@@ -766,6 +838,7 @@ class Ledger:
                     }
                     for row in movement_rows
                 )
+            result.extend(self.owner_message_context())
         return result
 
     def month_summary(self) -> list[tuple[str, Decimal, int]]:
