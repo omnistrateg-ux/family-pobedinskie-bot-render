@@ -32,6 +32,20 @@ ASSISTANT_CATEGORIES = (
 )
 MENU_REFRESH_VERSION = "2026-12-13-owner-inline-menu-v2"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+RUSSIAN_MONTHS = (
+    (1, ("январь", "января", "январе")),
+    (2, ("февраль", "февраля", "феврале")),
+    (3, ("март", "марта", "марте")),
+    (4, ("апрель", "апреля", "апреле")),
+    (5, ("май", "мая", "мае")),
+    (6, ("июнь", "июня", "июне")),
+    (7, ("июль", "июля", "июле")),
+    (8, ("август", "августа", "августе")),
+    (9, ("сентябрь", "сентября", "сентябре")),
+    (10, ("октябрь", "октября", "октябре")),
+    (11, ("ноябрь", "ноября", "ноябре")),
+    (12, ("декабрь", "декабря", "декабре")),
+)
 
 
 class TelegramBot:
@@ -524,6 +538,37 @@ class TelegramBot:
         if "вчера" in normalized:
             day = today - timedelta(days=1)
             return day, day + timedelta(days=1), f"вчера, {day:%d.%m.%Y}"
+
+        if any(
+            phrase in normalized
+            for phrase in ("текущий месяц", "этот месяц", "этом месяце", "с начала месяца")
+        ):
+            start = today.replace(day=1)
+            return start, today + timedelta(days=1), f"{start:%m.%Y}"
+
+        if any(
+            phrase in normalized
+            for phrase in ("прошлый месяц", "предыдущий месяц", "прошлом месяце")
+        ):
+            end = today.replace(day=1)
+            previous_day = end - timedelta(days=1)
+            start = previous_day.replace(day=1)
+            return start, end, f"{start:%m.%Y}"
+
+        year_match = re.search(r"\b(20\d{2})\b", normalized)
+        explicit_year = int(year_match.group(1)) if year_match else None
+        for month_number, forms in RUSSIAN_MONTHS:
+            if not any(re.search(rf"\b{re.escape(form)}\b", normalized) for form in forms):
+                continue
+            year = explicit_year or current.year
+            if explicit_year is None and month_number > current.month:
+                year -= 1
+            start = datetime(year, month_number, 1, tzinfo=MOSCOW_TZ)
+            if month_number == 12:
+                end = datetime(year + 1, 1, 1, tzinfo=MOSCOW_TZ)
+            else:
+                end = datetime(year, month_number + 1, 1, tzinfo=MOSCOW_TZ)
+            return start, end, f"{month_number:02d}.{year}"
 
         match = re.search(
             r"(?:\bза\b|\bна\b)\s*(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?",

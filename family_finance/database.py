@@ -803,6 +803,8 @@ class Ledger:
                         ],
                     }
                 )
+            if receipt_id is None and result:
+                result.insert(0, self._expense_summary_record(result))
             if receipt_id is None:
                 movement_filters = ["cash_movements.status = 'confirmed'"]
                 movement_params: list[object] = []
@@ -840,6 +842,71 @@ class Ledger:
                 )
             result.extend(self.owner_message_context())
         return result
+
+    @staticmethod
+    def _expense_summary_record(
+        records: list[dict[str, object]],
+    ) -> dict[str, object]:
+        personal_total = Decimal("0")
+        contract_total = Decimal("0")
+        personal_count = 0
+        contract_count = 0
+        groups: dict[str, dict[str, dict[str, object]]] = {
+            "by_beneficiary": {},
+            "by_category": {},
+            "by_sender": {},
+        }
+        available_months: dict[str, dict[str, object]] = {}
+
+        def add_group(group_name: str, key: object, amount: Decimal) -> None:
+            label = str(key or "не указано")
+            bucket = groups[group_name].setdefault(
+                label, {"name": label, "total": Decimal("0"), "count": 0}
+            )
+            bucket["total"] = Decimal(str(bucket["total"])) + amount
+            bucket["count"] = int(bucket["count"]) + 1
+
+        for record in records:
+            if record.get("record_type") != "expense" or record.get("amount") is None:
+                continue
+            amount = Decimal(str(record["amount"]))
+            month = str(record.get("created_at") or "")[:7]
+            if month:
+                month_bucket = available_months.setdefault(
+                    month, {"month": month, "total": Decimal("0"), "count": 0}
+                )
+                month_bucket["total"] = Decimal(str(month_bucket["total"])) + amount
+                month_bucket["count"] = int(month_bucket["count"]) + 1
+            if record.get("payment_method") == "company_contract":
+                contract_total += amount
+                contract_count += 1
+                continue
+            personal_total += amount
+            personal_count += 1
+            add_group("by_beneficiary", record.get("beneficiary"), amount)
+            add_group("by_category", record.get("category"), amount)
+            add_group("by_sender", record.get("sender"), amount)
+
+        def serialize(items: dict[str, dict[str, object]]) -> list[dict[str, object]]:
+            return [
+                {**item, "total": str(item["total"])}
+                for item in sorted(items.values(), key=lambda value: str(value["name"]))
+            ]
+
+        return {
+            "record_type": "expense_summary",
+            "personal_expense_total": str(personal_total),
+            "personal_expense_count": personal_count,
+            "company_contract_total": str(contract_total),
+            "company_contract_count": contract_count,
+            "by_beneficiary": serialize(groups["by_beneficiary"]),
+            "by_category": serialize(groups["by_category"]),
+            "by_sender": serialize(groups["by_sender"]),
+            "available_months": [
+                {**item, "total": str(item["total"])}
+                for item in sorted(available_months.values(), key=lambda value: str(value["month"]))
+            ],
+        }
 
     def month_summary(self) -> list[tuple[str, Decimal, int]]:
         month = datetime.now().astimezone().strftime("%Y-%m")

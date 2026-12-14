@@ -410,6 +410,28 @@ def test_today_question_uses_moscow_calendar_date():
     assert label == "сегодня, 14.12.2026"
 
 
+def test_named_month_question_uses_full_calendar_month():
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
+    start, end, label = TelegramBot.question_period_bounds(
+        "Сиделка за ноябрь сколько потратили?", now=now
+    )
+
+    assert start.isoformat() == "2026-11-01T00:00:00+03:00"
+    assert end.isoformat() == "2026-12-01T00:00:00+03:00"
+    assert label == "11.2026"
+
+
+def test_previous_month_question_uses_previous_calendar_month():
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
+    start, end, label = TelegramBot.question_period_bounds(
+        "Расходы за прошлый месяц", now=now
+    )
+
+    assert start.isoformat() == "2026-11-01T00:00:00+03:00"
+    assert end.isoformat() == "2026-12-01T00:00:00+03:00"
+    assert label == "11.2026"
+
+
 def test_finance_context_filters_dates_across_timezones(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite3")
     included = ledger.add_expense(
@@ -432,7 +454,49 @@ def test_finance_context_filters_dates_across_timezones(tmp_path):
         end_iso="2026-12-15T00:00:00+03:00",
     )
 
-    assert [row["receipt_id"] for row in context] == [included]
+    assert [
+        row["receipt_id"]
+        for row in context
+        if row.get("record_type") == "expense"
+    ] == [included]
+
+
+def test_finance_context_includes_reliable_expense_summary(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    ledger.upsert_user(
+        telegram_user_id=444,
+        role="assistant",
+        display_name="Кристина",
+        beneficiary=None,
+    )
+    ledger.add_expense(
+        telegram_user_id=444,
+        beneficiary="Сиделка",
+        amount=Decimal("2500"),
+        category="сиделка",
+        status="confirmed",
+        created_at="2026-11-02T12:00:00+03:00",
+    )
+    ledger.add_expense(
+        telegram_user_id=444,
+        beneficiary="Сиделка",
+        amount=Decimal("5000"),
+        category="сиделка",
+        status="confirmed",
+        created_at="2026-11-03T12:00:00+03:00",
+    )
+
+    context = ledger.finance_question_context(
+        start_iso="2026-11-01T00:00:00+03:00",
+        end_iso="2026-12-01T00:00:00+03:00",
+    )
+    summary = context[0]
+
+    assert summary["record_type"] == "expense_summary"
+    assert summary["personal_expense_total"] == "7500"
+    assert summary["by_beneficiary"] == [
+        {"name": "Сиделка", "total": "7500", "count": 2}
+    ]
 
 
 def test_report_filters_driver_period_and_confirmed_receipts(tmp_path):
