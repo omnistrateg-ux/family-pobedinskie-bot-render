@@ -19,6 +19,7 @@ from .openai_receipts import answer_finance_question, recognize_receipt
 
 LOGGER = logging.getLogger(__name__)
 BENEFICIARIES = ("Вика", "Егор", "Марик", "Личное", "Общее", "Автотранспорт")
+VEHICLES = ("Infiniti", "Mercedes", "Tank", "Cayenne", "Macan", "Lamborghini", "Бусик")
 ASSISTANT_CATEGORIES = (
     "Семья",
     "Обучение",
@@ -246,6 +247,22 @@ class TelegramBot:
         }
 
     @staticmethod
+    def vehicle_keyboard(expense_id: int | None = None) -> dict[str, Any]:
+        prefix = "vehicle" if expense_id is None else f"receipt_vehicle:{expense_id}"
+        buttons = [
+            {"text": vehicle, "callback_data": f"{prefix}:{vehicle}"}
+            for vehicle in VEHICLES
+        ]
+        return {
+            "inline_keyboard": [
+                buttons[0:2],
+                buttons[2:4],
+                buttons[4:6],
+                buttons[6:7],
+            ]
+        }
+
+    @staticmethod
     def extract_beneficiary(caption: str) -> str | None:
         normalized = caption.lower().replace("ё", "е")
         aliases = {
@@ -276,6 +293,31 @@ class TelegramBot:
             for child, patterns in aliases.items()
             if any(re.search(pattern, normalized) for pattern in patterns)
         ]
+
+    @staticmethod
+    def extract_vehicle(text: str) -> str | None:
+        normalized = text.lower().replace("ё", "е")
+        aliases = {
+            "Infiniti": (r"\binfiniti\b", r"\bинфинити\b"),
+            "Mercedes": (r"\bmercedes\b", r"\bмерседес\b", r"\bмерс\b"),
+            "Tank": (r"\btank\b", r"\bтанк\b"),
+            "Cayenne": (r"\bcayenne\b", r"\bкайен\b"),
+            "Macan": (r"\bmacan\b", r"\bмакан\b"),
+            "Lamborghini": (r"\blamborghini\b", r"\bламборгини\b"),
+            "Бусик": (
+                r"\bбусик\b",
+                r"\bбусика\b",
+                r"\bбусике\b",
+                r"\bбус\b",
+                r"\bмикроавтобус\b",
+            ),
+        }
+        matches = [
+            vehicle
+            for vehicle, patterns in aliases.items()
+            if any(re.search(pattern, normalized) for pattern in patterns)
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def display_name(message: dict[str, Any]) -> str:
@@ -681,6 +723,8 @@ class TelegramBot:
             f"Магазин: {expense.merchant or 'не распознан'}\n"
             f"Категория: {expense.category or 'не определена'}"
         )
+        if expense.vehicle:
+            caption += f"\nАвтомобиль: {expense.vehicle}"
         if expense.note:
             caption += f"\nОписание: {expense.note}"
         items = self.ledger.receipt_items(expense.id)
@@ -1351,10 +1395,14 @@ class TelegramBot:
         caption_children = self.extract_children(caption)
         pending_key = f"pending_beneficiary:{user_id}"
         pending_children_key = f"pending_children:{user_id}"
+        pending_vehicle_key = f"pending_vehicle:{user_id}"
         pending_beneficiary = self.ledger.get_setting(pending_key)
         pending_children_raw = self.ledger.get_setting(pending_children_key)
+        pending_vehicle = self.ledger.get_setting(pending_vehicle_key)
         self.ledger.delete_setting(pending_key)
         self.ledger.delete_setting(pending_children_key)
+        self.ledger.delete_setting(pending_vehicle_key)
+        caption_vehicle = self.extract_vehicle(caption)
 
         if len(caption_children) >= 2:
             beneficiaries = caption_children
@@ -1370,13 +1418,21 @@ class TelegramBot:
                 if driver and driver.role == "assistant"
                 else self.extract_beneficiary(caption) or pending_beneficiary
             )
+            if not beneficiary and caption_vehicle:
+                beneficiary = "Автотранспорт"
             if not beneficiary and self.is_owner(user_id):
                 beneficiary = "Личное"
             beneficiaries = [beneficiary or "Не распределено"]
 
         beneficiary_label = " + ".join(beneficiaries)
+        vehicle = (
+            caption_vehicle or pending_vehicle
+            if beneficiary_label == "Автотранспорт"
+            else None
+        )
         rejection_reasons: list[str] = []
         needs_beneficiary = beneficiaries == ["Не распределено"]
+        needs_vehicle = beneficiary_label == "Автотранспорт" and not vehicle
         if needs_beneficiary and driver and driver.role == "assistant":
             rejection_reasons.append("не выбран раздел расхода")
         if not is_receipt:
@@ -1385,12 +1441,12 @@ class TelegramBot:
             rejection_reasons.append("не удалось прочитать итоговую сумму")
         if driver and driver.role == "assistant" and not note:
             rejection_reasons.append("не добавлено короткое описание расхода")
-        accepted = not rejection_reasons and not needs_beneficiary
+        accepted = not rejection_reasons and not needs_beneficiary and not needs_vehicle
         status = (
             "confirmed"
             if accepted
             else "pending"
-            if needs_beneficiary and not rejection_reasons
+            if (needs_beneficiary or needs_vehicle) and not rejection_reasons
             else "rejected"
         )
         receipt_group = f"{user_id}:{message['message_id']}"
@@ -1400,6 +1456,7 @@ class TelegramBot:
             amount=amount,
             merchant=merchant,
             category=category,
+            vehicle=vehicle,
             note=note,
             receipt_path=str(local_path),
             receipt_group=receipt_group,
@@ -1408,6 +1465,8 @@ class TelegramBot:
         if receipt_items:
             self.ledger.replace_receipt_items(expense_id, receipt_items)
         allocation_text = f"Отмечен: {beneficiary_label}"
+        if vehicle:
+            allocation_text += f" · {vehicle}"
         status_text = (
             "✅ Принято"
             if accepted
@@ -1424,6 +1483,8 @@ class TelegramBot:
             keyboard = (
                 self.beneficiary_keyboard(expense_id)
                 if beneficiaries == ["Не распределено"]
+                else self.vehicle_keyboard(expense_id)
+                if needs_vehicle
                 else self.owner_home_keyboard()
             )
             await self.send_message(
@@ -1433,15 +1494,18 @@ class TelegramBot:
                 keyboard,
             )
         else:
+            driver_text = (
+                f"{status_text}. Чек №{expense_id}.{reason_text}\n"
+                f"{'Какой автомобиль?' if needs_vehicle else 'Куда отнести чек?'}"
+                if status == "pending"
+                else f"{status_text}. Чек №{expense_id}.{reason_text}"
+            )
             await self.send_message(
                 chat_id,
-                (
-                    f"{status_text}. Чек №{expense_id}.{reason_text}\n"
-                    "Куда отнести чек?"
-                    if status == "pending"
-                    else f"{status_text}. Чек №{expense_id}.{reason_text}"
-                ),
-                self.beneficiary_keyboard(expense_id)
+                driver_text,
+                self.vehicle_keyboard(expense_id)
+                if needs_vehicle
+                else self.beneficiary_keyboard(expense_id)
                 if status == "pending"
                 else None,
             )
@@ -1497,6 +1561,19 @@ class TelegramBot:
                 )
                 return
             self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.delete_setting(f"pending_vehicle:{user_id}")
+            if beneficiary == "Автотранспорт":
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Выбрано: Автотранспорт",
+                )
+                await self.send_message(
+                    chat_id,
+                    "Какой автомобиль?",
+                    self.vehicle_keyboard(),
+                )
+                return
             self.ledger.set_setting(
                 f"pending_beneficiary:{user_id}", beneficiary
             )
@@ -1510,6 +1587,88 @@ class TelegramBot:
                 f"Выбрано: {beneficiary}. Теперь отправьте фото чека.",
                 self.keyboard_for(user_id),
             )
+            return
+        if data.startswith("vehicle:"):
+            if not self.is_allowed(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Нет доступа",
+                    show_alert=True,
+                )
+                return
+            vehicle = data.removeprefix("vehicle:")
+            if vehicle not in VEHICLES:
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Не удалось выбрать автомобиль",
+                    show_alert=True,
+                )
+                return
+            self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.set_setting(f"pending_beneficiary:{user_id}", "Автотранспорт")
+            self.ledger.set_setting(f"pending_vehicle:{user_id}", vehicle)
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Выбрано: {vehicle}",
+            )
+            await self.send_message(
+                int(callback["message"]["chat"]["id"]),
+                f"Автотранспорт · {vehicle}. Теперь отправьте фото чека.",
+                self.keyboard_for(user_id),
+            )
+            return
+        if data.startswith("receipt_vehicle:"):
+            if not self.is_allowed(user_id):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Нет доступа",
+                    show_alert=True,
+                )
+                return
+            _, expense_id_raw, vehicle = data.split(":", 2)
+            if vehicle not in VEHICLES:
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Не удалось выбрать автомобиль",
+                    show_alert=True,
+                )
+                return
+            expense_id = int(expense_id_raw)
+            expense = self.ledger.get_expense(expense_id)
+            if not expense or (
+                not self.is_owner(user_id) and expense.telegram_user_id != user_id
+            ):
+                await self.api(
+                    "answerCallbackQuery",
+                    callback_query_id=callback["id"],
+                    text="Этот чек недоступен",
+                    show_alert=True,
+                )
+                return
+            self.ledger.update_vehicle(expense_id, vehicle)
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text=f"Записано: {vehicle}",
+            )
+            await self.send_message(
+                int(callback["message"]["chat"]["id"]),
+                f"Чек №{expense_id} записан: Автотранспорт · {vehicle}.",
+            )
+            owner_id = self.owner_id()
+            if owner_id and owner_id != user_id:
+                sender = self.ledger.get_user(user_id)
+                await self.send_message(
+                    owner_id,
+                    f"Чек №{expense_id} распределён: Автотранспорт · {vehicle}.\n"
+                    f"Отправитель: {sender.display_name if sender else user_id}.",
+                    self.owner_home_keyboard(),
+                )
             return
         if data.startswith("sender:reply:"):
             expense_id = int(data.removeprefix("sender:reply:"))
@@ -1647,12 +1806,25 @@ class TelegramBot:
             )
             return
         self.ledger.update_beneficiary(expense_id, beneficiary)
+        message = callback.get("message", {})
+        if beneficiary == "Автотранспорт":
+            await self.api(
+                "answerCallbackQuery",
+                callback_query_id=callback["id"],
+                text="Теперь выберите автомобиль",
+            )
+            if message:
+                await self.send_message(
+                    int(message["chat"]["id"]),
+                    f"Чек №{expense_id_raw}: какой автомобиль?",
+                    self.vehicle_keyboard(expense_id),
+                )
+            return
         await self.api(
             "answerCallbackQuery",
             callback_query_id=callback["id"],
             text=f"Записано: {beneficiary}",
         )
-        message = callback.get("message", {})
         if message:
             await self.send_message(
                 int(message["chat"]["id"]),
@@ -1856,12 +2028,18 @@ class TelegramBot:
             )
         elif beneficiary := self.extract_beneficiary(text):
             self.ledger.delete_setting(f"pending_children:{user_id}")
-            self.ledger.set_setting(f"pending_beneficiary:{user_id}", beneficiary)
-            await self.send_message(
-                chat_id,
-                f"Принято: следующее фото чека будет записано — {beneficiary}.",
-                self.keyboard_for(user_id),
-            )
+            if beneficiary == "Автотранспорт":
+                self.ledger.delete_setting(f"pending_beneficiary:{user_id}")
+                self.ledger.delete_setting(f"pending_vehicle:{user_id}")
+                await self.send_message(chat_id, "Какой автомобиль?", self.vehicle_keyboard())
+            else:
+                self.ledger.delete_setting(f"pending_vehicle:{user_id}")
+                self.ledger.set_setting(f"pending_beneficiary:{user_id}", beneficiary)
+                await self.send_message(
+                    chat_id,
+                    f"Принято: следующее фото чека будет записано — {beneficiary}.",
+                    self.keyboard_for(user_id),
+                )
         elif self.is_owner(user_id) and text.strip():
             receipt_id = self.referenced_receipt_id(message)
             sender_question = self.sender_question_from_text(text)

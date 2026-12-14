@@ -175,6 +175,48 @@ def test_new_receipt_choices_are_inline():
     ]
 
 
+def test_vehicle_choices_and_caption_aliases():
+    keyboard = TelegramBot.vehicle_keyboard()
+    labels = [
+        button["text"] for row in keyboard["inline_keyboard"] for button in row
+    ]
+
+    assert labels == [
+        "Infiniti",
+        "Mercedes",
+        "Tank",
+        "Cayenne",
+        "Macan",
+        "Lamborghini",
+        "Бусик",
+    ]
+    assert TelegramBot.extract_vehicle("Мойка для Инфинити") == "Infiniti"
+    assert TelegramBot.extract_vehicle("топливо Mercedes") == "Mercedes"
+    assert TelegramBot.extract_vehicle("мойка бусика") == "Бусик"
+
+
+def test_autotransport_receipt_waits_for_vehicle(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    expense_id = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Не распределено",
+        amount=Decimal("1500"),
+        category="автотранспорт",
+        status="pending",
+    )
+
+    ledger.update_beneficiary(expense_id, "Автотранспорт")
+    pending = ledger.get_expense(expense_id)
+    assert pending.status == "pending"
+    assert pending.vehicle is None
+
+    ledger.update_vehicle(expense_id, "Tank")
+    confirmed = ledger.get_expense(expense_id)
+    assert confirmed.status == "confirmed"
+    assert confirmed.vehicle == "Tank"
+    assert ledger.finance_question_context(receipt_id=expense_id)[0]["vehicle"] == "Tank"
+
+
 def test_receipt_items_are_available_to_owner_questions(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite3")
     ledger.upsert_user(

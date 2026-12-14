@@ -17,6 +17,7 @@ class Expense:
     amount: Decimal | None
     merchant: str | None
     category: str | None
+    vehicle: str | None
     note: str | None
     receipt_path: str | None
     receipt_group: str | None
@@ -86,6 +87,7 @@ class Ledger:
                     amount_kopecks INTEGER,
                     merchant TEXT,
                     category TEXT,
+                    vehicle TEXT,
                     note TEXT,
                     receipt_path TEXT,
                     receipt_group TEXT,
@@ -163,6 +165,8 @@ class Ledger:
                 )
             if "note" not in expense_columns:
                 connection.execute("ALTER TABLE expenses ADD COLUMN note TEXT")
+            if "vehicle" not in expense_columns:
+                connection.execute("ALTER TABLE expenses ADD COLUMN vehicle TEXT")
             invite_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(invites)").fetchall()
@@ -339,6 +343,7 @@ class Ledger:
         amount: Decimal | None = None,
         merchant: str | None = None,
         category: str | None = None,
+        vehicle: str | None = None,
         note: str | None = None,
         receipt_path: str | None = None,
         receipt_group: str | None = None,
@@ -352,8 +357,8 @@ class Ledger:
                 """
                 INSERT INTO expenses(
                     created_at, telegram_user_id, beneficiary, amount_kopecks,
-                    merchant, category, note, receipt_path, receipt_group, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    merchant, category, vehicle, note, receipt_path, receipt_group, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     created_at
@@ -363,6 +368,7 @@ class Ledger:
                     amount_kopecks,
                     merchant,
                     category,
+                    vehicle,
                     note,
                     receipt_path,
                     receipt_group,
@@ -431,12 +437,31 @@ class Ledger:
                 UPDATE expenses
                 SET beneficiary = ?,
                     status = CASE
-                        WHEN amount_kopecks IS NOT NULL THEN 'confirmed'
+                        WHEN amount_kopecks IS NOT NULL
+                         AND (? != 'Автотранспорт' OR vehicle IS NOT NULL)
+                        THEN 'confirmed'
+                        WHEN amount_kopecks IS NOT NULL THEN 'pending'
                         ELSE 'rejected'
                     END
                 WHERE id = ?
                 """,
-                (beneficiary, expense_id),
+                (beneficiary, beneficiary, expense_id),
+            )
+
+    def update_vehicle(self, expense_id: int, vehicle: str) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE expenses
+                SET vehicle = ?,
+                    status = CASE
+                        WHEN amount_kopecks IS NOT NULL
+                         AND beneficiary != 'Не распределено' THEN 'confirmed'
+                        ELSE status
+                    END
+                WHERE id = ?
+                """,
+                (vehicle, expense_id),
             )
 
     def recover_unallocated_receipts(self) -> list[Expense]:
@@ -616,6 +641,7 @@ class Ledger:
                         "amount": str(expense.net_amount) if expense.net_amount is not None else None,
                         "merchant": expense.merchant,
                         "category": expense.category,
+                        "vehicle": expense.vehicle,
                         "note": expense.note,
                         "items": [
                             {
@@ -709,6 +735,7 @@ class Ledger:
             amount=amount,
             merchant=str(row["merchant"]) if row["merchant"] else None,
             category=str(row["category"]) if row["category"] else None,
+            vehicle=str(row["vehicle"]) if row["vehicle"] else None,
             note=str(row["note"]) if row["note"] else None,
             receipt_path=str(row["receipt_path"]) if row["receipt_path"] else None,
             receipt_group=str(row["receipt_group"]) if row["receipt_group"] else None,
