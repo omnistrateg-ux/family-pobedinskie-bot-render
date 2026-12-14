@@ -22,6 +22,7 @@ class Expense:
     note: str | None
     receipt_path: str | None
     receipt_group: str | None
+    rejection_reason: str | None
     refunded: Decimal
     status: str
 
@@ -93,6 +94,7 @@ class Ledger:
                     note TEXT,
                     receipt_path TEXT,
                     receipt_group TEXT,
+                    rejection_reason TEXT,
                     refunded_kopecks INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'pending'
                 );
@@ -171,6 +173,8 @@ class Ledger:
                 connection.execute("ALTER TABLE expenses ADD COLUMN vehicle TEXT")
             if "payment_method" not in expense_columns:
                 connection.execute("ALTER TABLE expenses ADD COLUMN payment_method TEXT")
+            if "rejection_reason" not in expense_columns:
+                connection.execute("ALTER TABLE expenses ADD COLUMN rejection_reason TEXT")
             invite_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(invites)").fetchall()
@@ -352,6 +356,7 @@ class Ledger:
         note: str | None = None,
         receipt_path: str | None = None,
         receipt_group: str | None = None,
+        rejection_reason: str | None = None,
         status: str = "pending",
         created_at: str | None = None,
     ) -> int:
@@ -363,8 +368,8 @@ class Ledger:
                 INSERT INTO expenses(
                     created_at, telegram_user_id, beneficiary, amount_kopecks,
                     merchant, category, vehicle, payment_method,
-                    note, receipt_path, receipt_group, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    note, receipt_path, receipt_group, rejection_reason, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     created_at
@@ -379,6 +384,7 @@ class Ledger:
                     note,
                     receipt_path,
                     receipt_group,
+                    rejection_reason,
                     status,
                 ),
             )
@@ -806,6 +812,9 @@ class Ledger:
             note=str(row["note"]) if row["note"] else None,
             receipt_path=str(row["receipt_path"]) if row["receipt_path"] else None,
             receipt_group=str(row["receipt_group"]) if row["receipt_group"] else None,
+            rejection_reason=(
+                str(row["rejection_reason"]) if row["rejection_reason"] else None
+            ),
             refunded=Decimal(int(row["refunded_kopecks"] or 0)) / 100,
             status=str(row["status"]),
         )

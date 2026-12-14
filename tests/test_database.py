@@ -330,6 +330,23 @@ def test_owner_can_reference_receipt_in_natural_russian():
     assert TelegramBot.receipt_id_from_text("Расшифруй чек №104") == 104
     assert TelegramBot.asks_to_show_receipt("Покажи чек номер четыре") is True
     assert TelegramBot.asks_to_show_receipt("Почему в чеке №4 такая сумма?") is False
+    assert TelegramBot.asks_about_receipt_problem("Что он делает не так?") is True
+    assert TelegramBot.asks_about_receipt_problem("Почему чек отклонён?") is True
+
+
+def test_rejected_receipt_keeps_exact_reason(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    expense_id = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Автотранспорт",
+        rejection_reason="не удалось прочитать итоговую сумму",
+        status="rejected",
+    )
+
+    expense = ledger.get_expense(expense_id)
+
+    assert expense is not None
+    assert expense.rejection_reason == "не удалось прочитать итоговую сумму"
 
 
 def test_today_question_uses_moscow_calendar_date():

@@ -942,6 +942,50 @@ class TelegramBot:
         )
 
     @staticmethod
+    def asks_about_receipt_problem(text: str) -> bool:
+        normalized = text.lower().replace("ё", "е")
+        return (
+            "почему" in normalized
+            and any(word in normalized for word in ("отклон", "не принят", "отказ"))
+        ) or any(
+            phrase in normalized
+            for phrase in (
+                "что он делает не так",
+                "что не так",
+                "почему не принят",
+                "почему отклон",
+                "почему отказ",
+                "причина отказ",
+            )
+        )
+
+    async def explain_receipt_status(self, chat_id: int, expense: Expense) -> None:
+        sender = self.ledger.get_user(expense.telegram_user_id)
+        sender_name = sender.display_name if sender else str(expense.telegram_user_id)
+        if expense.status == "rejected":
+            reason = expense.rejection_reason or "документ не удалось распознать"
+            text = (
+                f"Чек №{expense.id} от {sender_name} отклонён. "
+                f"Причина: {reason}."
+            )
+        elif expense.status == "pending":
+            missing: list[str] = []
+            if expense.beneficiary == "Не распределено":
+                missing.append("выбрать графу расхода")
+            if expense.beneficiary == "Автотранспорт" and not expense.vehicle:
+                missing.append("выбрать автомобиль")
+            if expense.vehicle == "Mercedes" and not expense.payment_method:
+                missing.append("указать способ оплаты")
+            text = (
+                f"Чек №{expense.id} от {sender_name} не отклонён, а ждёт уточнения: "
+                + (", ".join(missing) if missing else "завершить распределение")
+                + "."
+            )
+        else:
+            text = f"Чек №{expense.id} от {sender_name} уже принят."
+        await self.send_message(chat_id, text, self.owner_home_keyboard())
+
+    @staticmethod
     def sender_question_from_text(text: str) -> str | None:
         match = re.match(
             r"^\s*спроси(?:те)?[^,:–—-]*[,:–—-]\s*(.+?)\s*$",
@@ -957,6 +1001,13 @@ class TelegramBot:
         *,
         receipt_id: int | None = None,
     ) -> None:
+        if receipt_id is not None and self.asks_about_receipt_problem(question):
+            expense = self.ledger.get_expense(receipt_id)
+            if not expense:
+                await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
+                return
+            await self.explain_receipt_status(chat_id, expense)
+            return
         if receipt_id is not None and self.asks_to_show_receipt(question):
             await self.send_owner_receipt(chat_id, receipt_id)
             return
@@ -1475,7 +1526,7 @@ class TelegramBot:
                 receipt_items = receipt.items
                 is_receipt = receipt.is_receipt
                 if not is_receipt:
-                    recognition_note = "На фотографии не найден кассовый чек."
+                    recognition_note = "На фотографии не найден чек или документ об оплате."
                 else:
                     recognition_note = (
                         f"Сумма: {amount:.2f} ₽\n"
@@ -1565,7 +1616,7 @@ class TelegramBot:
         if needs_beneficiary and driver and driver.role == "assistant":
             rejection_reasons.append("не выбран раздел расхода")
         if not is_receipt:
-            rejection_reasons.append("на фотографии не найден кассовый чек")
+            rejection_reasons.append("на фотографии не найден чек или документ об оплате")
         elif amount is None:
             rejection_reasons.append("не удалось прочитать итоговую сумму")
         if driver and driver.role == "assistant" and not note:
@@ -1596,6 +1647,7 @@ class TelegramBot:
             note=note,
             receipt_path=str(local_path),
             receipt_group=receipt_group,
+            rejection_reason="; ".join(rejection_reasons) or None,
             status=status,
         )
         if receipt_items:
@@ -1656,6 +1708,7 @@ class TelegramBot:
             owner_id = self.owner_id()
             if owner_id:
                 driver_name = driver.display_name if driver else str(user_id)
+                self.ledger.set_setting("last_owner_receipt_id", str(expense_id))
                 await self.send_photo(
                     owner_id,
                     str(photo["file_id"]),
@@ -2289,6 +2342,10 @@ class TelegramBot:
                 )
         elif self.is_owner(user_id) and text.strip():
             receipt_id = self.referenced_receipt_id(message)
+            if receipt_id is None and self.asks_about_receipt_problem(text):
+                recent_receipt = self.ledger.get_setting("last_owner_receipt_id")
+                if recent_receipt and recent_receipt.isdigit():
+                    receipt_id = int(recent_receipt)
             sender_question = self.sender_question_from_text(text)
             if receipt_id is not None and sender_question:
                 await self.relay_owner_question_to_sender(
