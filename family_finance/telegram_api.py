@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import io
 import logging
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -16,7 +18,7 @@ import httpx
 from .config import Settings
 from .database import Expense, Ledger
 from .local_receipts import recognize_receipt_locally
-from .openai_receipts import answer_finance_question, recognize_receipt
+from .openai_receipts import ReceiptData, answer_finance_question, recognize_receipt
 
 
 LOGGER = logging.getLogger(__name__)
@@ -32,6 +34,11 @@ ASSISTANT_CATEGORIES = (
 )
 MENU_REFRESH_VERSION = "2026-12-13-owner-inline-menu-v2"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+DUPLICATE_RECEIPT_TEXT = "Этот чек уже зарегистрирован."
+POSSIBLE_DUPLICATE_TEXT = (
+    "\n⚠️ Возможный дубль. За последние 24 часа уже была запись "
+    "с такой же суммой и продавцом. Этот чек сохранён."
+)
 RUSSIAN_MONTHS = (
     (1, ("январь", "января", "январе")),
     (2, ("февраль", "февраля", "феврале")),
@@ -1594,162 +1601,143 @@ class TelegramBot:
     async def handle_photo(self, message: dict[str, Any]) -> None:
         chat_id = int(message["chat"]["id"])
         user_id = int(message["from"]["id"])
+        message_id = int(message["message_id"])
         photo = message["photo"][-1]
+        photo_identity = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "telegram_user_id": user_id,
+            "file_unique_id": photo.get("file_unique_id") or None,
+        }
+        if self.ledger.has_photo_receipt(**photo_identity):
+            await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
+            return
+
         file_info = await self.api("getFile", file_id=photo["file_id"])
+        if not photo_identity["file_unique_id"]:
+            photo_identity["file_unique_id"] = file_info.get("file_unique_id") or None
         telegram_path = str(file_info["file_path"])
         suffix = Path(telegram_path).suffix or ".jpg"
-        self.settings.receipts_dir.mkdir(parents=True, exist_ok=True)
-        local_path = self.settings.receipts_dir / f"{message['message_id']}_{user_id}{suffix}"
         download = await self.client.get(f"{self.file_url}/{telegram_path}")
         download.raise_for_status()
-        local_path.write_bytes(download.content)
+        photo_sha256 = hashlib.sha256(download.content).hexdigest()
+        if self.ledger.has_photo_receipt(**photo_identity, photo_sha256=photo_sha256):
+            await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
+            return
 
-        amount = None
-        merchant = None
-        category = None
-        receipt_items: tuple[object, ...] = ()
-        is_receipt = True
-        recognition_note = ""
-        if self.settings.openai_api_key:
-            try:
-                receipt = await recognize_receipt(
-                    local_path,
-                    api_key=self.settings.openai_api_key,
-                    model=self.settings.openai_model,
-                    owner_instructions=self.ledger.owner_instructions(),
-                )
-                amount = receipt.amount
-                merchant = receipt.merchant
-                category = receipt.category
-                receipt_items = receipt.items
-                is_receipt = receipt.is_receipt
-                if not is_receipt:
-                    recognition_note = "На фотографии не найден чек или документ об оплате."
-                else:
-                    recognition_note = (
-                        f"Сумма: {amount:.2f} ₽\n"
-                        if amount is not None
-                        else "Сумма не распознана\n"
-                    )
-                    recognition_note += (
-                        f"Магазин: {merchant or 'не распознан'}\n"
-                        f"Категория: {category or 'не определена'}"
-                    )
-            except Exception:
-                LOGGER.exception("Receipt recognition failed")
-                recognition_note = "Фото сохранено, но распознать чек не удалось."
-        else:
-            try:
-                receipt = await recognize_receipt_locally(local_path)
-                amount = receipt.amount
-                merchant = receipt.merchant
-                category = receipt.category
-                recognition_note = (
-                    f"Сумма: {amount:.2f} ₽\n" if amount is not None else "Сумма не распознана\n"
-                )
-                recognition_note += (
-                    f"Магазин: {merchant or 'не распознан'}\n"
-                    f"Категория: {category or 'не определена'}"
-                )
-            except Exception:
-                LOGGER.exception("Local receipt recognition failed")
-                recognition_note = "Фото сохранено, но локально распознать чек не удалось."
+        self.settings.receipts_dir.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            dir=self.settings.receipts_dir,
+            prefix=f"{chat_id}_{message_id}_",
+            suffix=suffix,
+            delete=False,
+        ) as local_photo:
+            local_path = Path(local_photo.name)
 
-        driver = self.ledger.get_user(user_id)
-        caption = str(message.get("caption", ""))
-        note = caption.strip() or None
-        caption_children = self.extract_children(caption)
-        pending_key = f"pending_beneficiary:{user_id}"
-        pending_children_key = f"pending_children:{user_id}"
-        pending_vehicle_key = f"pending_vehicle:{user_id}"
-        pending_payment_key = f"pending_payment_method:{user_id}"
-        pending_beneficiary = self.ledger.get_setting(pending_key)
-        pending_children_raw = self.ledger.get_setting(pending_children_key)
-        pending_vehicle = self.ledger.get_setting(pending_vehicle_key)
-        pending_payment = self.ledger.get_setting(pending_payment_key)
-        self.ledger.delete_setting(pending_key)
-        self.ledger.delete_setting(pending_children_key)
-        self.ledger.delete_setting(pending_vehicle_key)
-        self.ledger.delete_setting(pending_payment_key)
-        caption_vehicle = self.extract_vehicle(caption)
-        caption_payment = self.extract_payment_method(caption)
-
-        if len(caption_children) >= 2:
-            beneficiaries = caption_children
-        elif pending_children_raw:
-            beneficiaries = [
-                child
-                for child in pending_children_raw.split("|")
-                if child in BENEFICIARIES[:3]
+        expense_id = None
+        try:
+            local_path.write_bytes(download.content)
+            receipt, recognition_note = await self._recognize_photo_receipt(local_path)
+            amount = receipt.amount
+            driver = self.ledger.get_user(user_id)
+            caption = str(message.get("caption", ""))
+            note = caption.strip() or None
+            caption_children = self.extract_children(caption)
+            pending_keys = [
+                f"pending_{field}:{user_id}"
+                for field in ("beneficiary", "children", "vehicle", "payment_method")
             ]
-        else:
-            beneficiary = (
-                pending_beneficiary
-                if driver and driver.role == "assistant"
-                else self.extract_beneficiary(caption) or pending_beneficiary
+            pending_settings = {key: self.ledger.get_setting(key) for key in pending_keys}
+            pending_beneficiary, pending_children_raw, pending_vehicle, pending_payment = (
+                pending_settings.values()
             )
-            if not beneficiary and caption_vehicle:
-                beneficiary = "Автотранспорт"
-            if not beneficiary and self.is_owner(user_id):
-                beneficiary = "Личное"
-            beneficiaries = [beneficiary or "Не распределено"]
+            caption_vehicle = self.extract_vehicle(caption)
+            caption_payment = self.extract_payment_method(caption)
 
-        beneficiary_label = " + ".join(beneficiaries)
-        vehicle = (
-            caption_vehicle or pending_vehicle
-            if beneficiary_label == "Автотранспорт"
-            else None
-        )
-        payment_method = None
-        if beneficiary_label == "Автотранспорт" and vehicle:
-            payment_method = (
-                caption_payment or pending_payment
-                if vehicle == "Mercedes"
-                else "personal"
+            if len(caption_children) >= 2:
+                beneficiaries = caption_children
+            elif pending_children_raw:
+                beneficiaries = [
+                    child
+                    for child in pending_children_raw.split("|")
+                    if child in BENEFICIARIES[:3]
+                ]
+            else:
+                beneficiary = (
+                    pending_beneficiary
+                    if driver and driver.role == "assistant"
+                    else self.extract_beneficiary(caption) or pending_beneficiary
+                )
+                if not beneficiary and caption_vehicle:
+                    beneficiary = "Автотранспорт"
+                if not beneficiary and self.is_owner(user_id):
+                    beneficiary = "Личное"
+                beneficiaries = [beneficiary or "Не распределено"]
+
+            beneficiary_label = " + ".join(beneficiaries)
+            vehicle = (
+                caption_vehicle or pending_vehicle
+                if beneficiary_label == "Автотранспорт"
+                else None
             )
-        rejection_reasons: list[str] = []
-        needs_beneficiary = beneficiaries == ["Не распределено"]
-        needs_vehicle = beneficiary_label == "Автотранспорт" and not vehicle
-        needs_payment = vehicle == "Mercedes" and not payment_method
-        if needs_beneficiary and driver and driver.role == "assistant":
-            rejection_reasons.append("не выбран раздел расхода")
-        if not is_receipt:
-            rejection_reasons.append("на фотографии не найден чек или документ об оплате")
-        elif amount is None:
-            rejection_reasons.append("не удалось прочитать итоговую сумму")
-        if driver and driver.role == "assistant" and not note:
-            rejection_reasons.append("не добавлено короткое описание расхода")
-        accepted = (
-            not rejection_reasons
-            and not needs_beneficiary
-            and not needs_vehicle
-            and not needs_payment
-        )
-        status = (
-            "confirmed"
-            if accepted
-            else "pending"
-            if (needs_beneficiary or needs_vehicle or needs_payment)
-            and not rejection_reasons
-            else "rejected"
-        )
-        receipt_group = f"{user_id}:{message['message_id']}"
-        expense_id = self.ledger.add_expense(
-            telegram_user_id=user_id,
-            beneficiary=beneficiary_label,
-            amount=amount,
-            merchant=merchant,
-            category=category,
-            vehicle=vehicle,
-            payment_method=payment_method,
-            note=note,
-            receipt_path=str(local_path),
-            receipt_group=receipt_group,
-            rejection_reason="; ".join(rejection_reasons) or None,
-            status=status,
-        )
-        if receipt_items:
-            self.ledger.replace_receipt_items(expense_id, receipt_items)
+            payment_method = None
+            if beneficiary_label == "Автотранспорт" and vehicle:
+                payment_method = (
+                    caption_payment or pending_payment
+                    if vehicle == "Mercedes"
+                    else "personal"
+                )
+            rejection_reasons: list[str] = []
+            needs_beneficiary = beneficiaries == ["Не распределено"]
+            needs_vehicle = beneficiary_label == "Автотранспорт" and not vehicle
+            needs_payment = vehicle == "Mercedes" and not payment_method
+            if needs_beneficiary and driver and driver.role == "assistant":
+                rejection_reasons.append("не выбран раздел расхода")
+            if not receipt.is_receipt:
+                rejection_reasons.append("на фотографии не найден чек или документ об оплате")
+            elif amount is None:
+                rejection_reasons.append("не удалось прочитать итоговую сумму")
+            if driver and driver.role == "assistant" and not note:
+                rejection_reasons.append("не добавлено короткое описание расхода")
+            accepted = (
+                not rejection_reasons
+                and not needs_beneficiary
+                and not needs_vehicle
+                and not needs_payment
+            )
+            status = (
+                "confirmed"
+                if accepted
+                else "pending"
+                if (needs_beneficiary or needs_vehicle or needs_payment)
+                and not rejection_reasons
+                else "rejected"
+            )
+            result = self.ledger.add_photo_receipt(
+                **photo_identity,
+                photo_sha256=photo_sha256,
+                beneficiary=beneficiary_label,
+                amount=amount,
+                merchant=receipt.merchant,
+                category=receipt.category,
+                vehicle=vehicle,
+                payment_method=payment_method,
+                note=note,
+                receipt_path=str(local_path),
+                rejection_reason="; ".join(rejection_reasons) or None,
+                status=status,
+                items=receipt.items,
+                pending_settings=pending_settings,
+            )
+            expense_id = result.expense_id
+        finally:
+            if expense_id is None:
+                local_path.unlink(missing_ok=True)
+
+        if expense_id is None:
+            await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
+            return
+        warning = POSSIBLE_DUPLICATE_TEXT if result.possible_duplicate else ""
         allocation_text = f"Отмечен: {beneficiary_label}"
         if vehicle:
             allocation_text += f" · {vehicle}"
@@ -1782,7 +1770,7 @@ class TelegramBot:
             await self.send_message(
                 chat_id,
                 f"{status_text}. Чек №{expense_id}.{reason_text}\n"
-                f"{allocation_text}.\n{recognition_note}",
+                f"{allocation_text}.\n{recognition_note}{warning}",
                 keyboard,
             )
         else:
@@ -1794,7 +1782,7 @@ class TelegramBot:
             )
             await self.send_message(
                 chat_id,
-                driver_text,
+                driver_text + warning,
                 self.vehicle_keyboard(expense_id)
                 if needs_vehicle
                 else self.payment_method_keyboard(expense_id)
@@ -1812,9 +1800,43 @@ class TelegramBot:
                     str(photo["file_id"]),
                     f"{status_text}. Новый чек №{expense_id}.{reason_text}\n"
                     f"Отправитель: {driver_name}\n"
-                    f"{allocation_text}\n{recognition_note}",
+                    f"{allocation_text}\n{recognition_note}{warning}",
                     self.receipt_actions_keyboard(expense_id),
                 )
+
+    async def _recognize_photo_receipt(self, local_path: Path) -> tuple[ReceiptData, str]:
+        try:
+            if self.settings.openai_api_key:
+                receipt = await recognize_receipt(
+                    local_path,
+                    api_key=self.settings.openai_api_key,
+                    model=self.settings.openai_model,
+                    owner_instructions=self.ledger.owner_instructions(),
+                )
+            else:
+                local = await recognize_receipt_locally(local_path)
+                receipt = ReceiptData(True, local.amount, local.merchant, local.category)
+        except Exception:
+            if self.settings.openai_api_key:
+                LOGGER.exception("Receipt recognition failed")
+                note = "Фото сохранено, но распознать чек не удалось."
+            else:
+                LOGGER.exception("Local receipt recognition failed")
+                note = "Фото сохранено, но локально распознать чек не удалось."
+            return ReceiptData(True, None, None, None), note
+
+        if not receipt.is_receipt:
+            return receipt, "На фотографии не найден чек или документ об оплате."
+        amount_text = (
+            f"Сумма: {receipt.amount:.2f} ₽"
+            if receipt.amount is not None
+            else "Сумма не распознана"
+        )
+        return receipt, (
+            f"{amount_text}\n"
+            f"Магазин: {receipt.merchant or 'не распознан'}\n"
+            f"Категория: {receipt.category or 'не определена'}"
+        )
 
     async def handle_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data", ""))

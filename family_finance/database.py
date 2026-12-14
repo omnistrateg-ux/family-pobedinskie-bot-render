@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 import sqlite3
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,12 @@ class ReceiptItemRow:
     quantity: Decimal | None
     unit_price: Decimal | None
     total: Decimal | None
+
+
+@dataclass(frozen=True)
+class PhotoReceiptResult:
+    expense_id: int | None
+    possible_duplicate: bool = False
 
 
 class Ledger:
@@ -139,6 +151,15 @@ class Ledger:
                     FOREIGN KEY(expense_id) REFERENCES expenses(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS receipt_photo_keys (
+                    expense_id INTEGER PRIMARY KEY REFERENCES expenses(id),
+                    chat_id INTEGER,
+                    message_id INTEGER,
+                    file_unique_id TEXT UNIQUE,
+                    photo_sha256 TEXT NOT NULL UNIQUE,
+                    UNIQUE(chat_id, message_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS imported_records (
                     source_key TEXT PRIMARY KEY,
                     source_name TEXT NOT NULL,
@@ -162,12 +183,16 @@ class Ledger:
                     ON expenses(created_at);
                 CREATE INDEX IF NOT EXISTS idx_expenses_beneficiary
                     ON expenses(beneficiary);
+                CREATE INDEX IF NOT EXISTS idx_expenses_merchant_amount
+                    ON expenses(amount_kopecks)
+                    WHERE merchant IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS idx_receipt_items_expense
                     ON receipt_items(expense_id);
                 CREATE INDEX IF NOT EXISTS idx_owner_messages_created_at
                     ON owner_messages(created_at);
                 """
             )
+            connection.execute("BEGIN IMMEDIATE")
             expense_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(expenses)").fetchall()
@@ -202,6 +227,60 @@ class Ledger:
                 WHERE receipt_group IS NULL
                 """
             )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_expenses_receipt_group
+                    ON expenses(receipt_group)
+                """
+            )
+        self._index_legacy_receipt_photos()
+
+    def _index_legacy_receipt_photos(self) -> None:
+        marker = "receipt_photo_hash_backfill_v1"
+        with self.connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM settings WHERE key = ?", (marker,)
+            ).fetchone():
+                return
+            expenses = connection.execute(
+                """
+                SELECT id, receipt_path FROM expenses
+                WHERE receipt_path IS NOT NULL AND receipt_path != ''
+                  AND id NOT IN (SELECT expense_id FROM receipt_photo_keys)
+                ORDER BY CASE status WHEN 'confirmed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                         id
+                """
+            ).fetchall()
+
+        hashes = []
+        unavailable = 0
+        for expense in expenses:
+            path = Path(expense["receipt_path"])
+            try:
+                if not path.is_file():
+                    unavailable += 1
+                    continue
+                with path.open("rb") as photo:
+                    digest = hashlib.file_digest(photo, "sha256").hexdigest()
+            except OSError:
+                unavailable += 1
+                continue
+            hashes.append((expense["id"], digest))
+
+        with self.connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO receipt_photo_keys(expense_id, photo_sha256) VALUES (?, ?)
+                ON CONFLICT DO NOTHING
+                """,
+                hashes,
+            )
+            connection.execute(
+                "INSERT INTO settings(key, value) VALUES (?, 'done') ON CONFLICT(key) DO NOTHING",
+                (marker,),
+            )
+        if unavailable:
+            LOGGER.warning("Could not index %s unavailable historical receipt photos", unavailable)
 
     def upsert_user(
         self,
@@ -432,35 +511,203 @@ class Ledger:
         status: str = "pending",
         created_at: str | None = None,
     ) -> int:
-        amount_kopecks = int(amount * 100) if amount is not None else None
-        receipt_group = receipt_group or f"expense-{uuid.uuid4().hex}"
         with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO expenses(
-                    created_at, telegram_user_id, beneficiary, amount_kopecks,
-                    merchant, category, vehicle, payment_method,
-                    note, receipt_path, receipt_group, rejection_reason, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    created_at
-                    or datetime.now().astimezone().isoformat(timespec="seconds"),
-                    telegram_user_id,
-                    beneficiary,
-                    amount_kopecks,
-                    merchant,
-                    category,
-                    vehicle,
-                    payment_method,
-                    note,
-                    receipt_path,
-                    receipt_group,
-                    rejection_reason,
-                    status,
+            return self._insert_expense(
+                connection,
+                telegram_user_id=telegram_user_id,
+                beneficiary=beneficiary,
+                amount_kopecks=int(amount * 100) if amount is not None else None,
+                merchant=merchant,
+                category=category,
+                vehicle=vehicle,
+                payment_method=payment_method,
+                note=note,
+                receipt_path=receipt_path,
+                receipt_group=receipt_group or f"expense-{uuid.uuid4().hex}",
+                rejection_reason=rejection_reason,
+                status=status,
+                created_at=(
+                    created_at or datetime.now().astimezone().isoformat(timespec="seconds")
                 ),
             )
-            return int(cursor.lastrowid)
+
+    @staticmethod
+    def _insert_expense(
+        connection: sqlite3.Connection,
+        *,
+        telegram_user_id: int,
+        beneficiary: str,
+        amount_kopecks: int | None,
+        merchant: str | None,
+        category: str | None,
+        vehicle: str | None,
+        payment_method: str | None,
+        note: str | None,
+        receipt_path: str | None,
+        receipt_group: str,
+        rejection_reason: str | None,
+        status: str,
+        created_at: str,
+    ) -> int:
+        cursor = connection.execute(
+            """
+            INSERT INTO expenses(
+                created_at, telegram_user_id, beneficiary, amount_kopecks,
+                merchant, category, vehicle, payment_method,
+                note, receipt_path, receipt_group, rejection_reason, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                created_at, telegram_user_id, beneficiary, amount_kopecks, merchant,
+                category, vehicle, payment_method, note, receipt_path, receipt_group,
+                rejection_reason, status,
+            ),
+        )
+        return int(cursor.lastrowid)
+
+    @staticmethod
+    def _has_photo_receipt(
+        connection: sqlite3.Connection,
+        *,
+        chat_id: int,
+        message_id: int,
+        telegram_user_id: int,
+        file_unique_id: str | None,
+        photo_sha256: str | None,
+    ) -> bool:
+        if connection.execute(
+            """
+            SELECT 1 FROM receipt_photo_keys
+            WHERE (chat_id = ? AND message_id = ?) OR file_unique_id = ? OR photo_sha256 = ?
+            LIMIT 1
+            """,
+            (chat_id, message_id, file_unique_id, photo_sha256),
+        ).fetchone():
+            return True
+        # Older private messages were recorded as sender:message without a chat ID.
+        return chat_id == telegram_user_id and connection.execute(
+            """
+            SELECT 1 FROM expenses
+            WHERE receipt_group = ? AND telegram_user_id = ? AND receipt_path IS NOT NULL
+            LIMIT 1
+            """,
+            (f"{telegram_user_id}:{message_id}", telegram_user_id),
+        ).fetchone() is not None
+
+    def has_photo_receipt(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        telegram_user_id: int,
+        file_unique_id: str | None,
+        photo_sha256: str | None = None,
+    ) -> bool:
+        with self.connect() as connection:
+            return self._has_photo_receipt(
+                connection,
+                chat_id=chat_id,
+                message_id=message_id,
+                telegram_user_id=telegram_user_id,
+                file_unique_id=file_unique_id,
+                photo_sha256=photo_sha256,
+            )
+
+    @staticmethod
+    def _normalize_merchant(merchant: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", merchant).casefold().split())
+
+    def _has_similar_expense(
+        self,
+        connection: sqlite3.Connection,
+        amount_kopecks: int | None,
+        merchant: str | None,
+        created_at: str,
+    ) -> bool:
+        normalized_merchant = self._normalize_merchant(merchant or "")
+        if amount_kopecks is None or not normalized_merchant:
+            return False
+        matches = connection.execute(
+            """
+            SELECT merchant FROM expenses
+            WHERE amount_kopecks = ? AND merchant IS NOT NULL
+              AND julianday(created_at) BETWEEN julianday(?) - 1 AND julianday(?)
+            """,
+            (amount_kopecks, created_at, created_at),
+        )
+        return any(
+            self._normalize_merchant(row["merchant"]) == normalized_merchant for row in matches
+        )
+
+    def add_photo_receipt(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        telegram_user_id: int,
+        file_unique_id: str | None,
+        photo_sha256: str,
+        beneficiary: str,
+        amount: Decimal | None,
+        merchant: str | None,
+        category: str | None,
+        vehicle: str | None,
+        payment_method: str | None,
+        note: str | None,
+        receipt_path: str,
+        rejection_reason: str | None,
+        status: str,
+        items: tuple[object, ...],
+        pending_settings: dict[str, str | None],
+    ) -> PhotoReceiptResult:
+        amount_kopecks = int(amount * 100) if amount is not None else None
+        with self.connect() as connection:
+            # Serialize the authoritative check and write across connections and processes.
+            connection.execute("BEGIN IMMEDIATE")
+            if self._has_photo_receipt(
+                connection,
+                chat_id=chat_id,
+                message_id=message_id,
+                telegram_user_id=telegram_user_id,
+                file_unique_id=file_unique_id,
+                photo_sha256=photo_sha256,
+            ):
+                return PhotoReceiptResult(None)
+
+            created_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            possible_duplicate = self._has_similar_expense(
+                connection, amount_kopecks, merchant, created_at
+            )
+            expense_id = self._insert_expense(
+                connection,
+                telegram_user_id=telegram_user_id,
+                beneficiary=beneficiary,
+                amount_kopecks=amount_kopecks,
+                merchant=merchant,
+                category=category,
+                vehicle=vehicle,
+                payment_method=payment_method,
+                note=note,
+                receipt_path=receipt_path,
+                receipt_group=f"telegram:{chat_id}:{message_id}",
+                rejection_reason=rejection_reason,
+                status=status,
+                created_at=created_at,
+            )
+            connection.execute(
+                """
+                INSERT INTO receipt_photo_keys(
+                    expense_id, chat_id, message_id, file_unique_id, photo_sha256
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (expense_id, chat_id, message_id, file_unique_id, photo_sha256),
+            )
+            self._insert_receipt_items(connection, expense_id, items)
+            connection.executemany(
+                "DELETE FROM settings WHERE key = ? AND value = ?",
+                pending_settings.items(),
+            )
+            return PhotoReceiptResult(expense_id, possible_duplicate)
 
     def import_expense(
         self,
@@ -650,34 +897,42 @@ class Ledger:
         expense_id: int,
         items: list[object] | tuple[object, ...],
     ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                "DELETE FROM receipt_items WHERE expense_id = ?", (expense_id,)
+            )
+            self._insert_receipt_items(connection, expense_id, items)
+
+    @staticmethod
+    def _insert_receipt_items(
+        connection: sqlite3.Connection,
+        expense_id: int,
+        items: list[object] | tuple[object, ...],
+    ) -> None:
         def money_kopecks(value: object) -> int | None:
             if value is None:
                 return None
             return int(Decimal(str(value)) * 100)
 
-        with self.connect() as connection:
+        for item in items:
+            name = str(getattr(item, "name", "") or "").strip()
+            if not name:
+                continue
+            quantity = getattr(item, "quantity", None)
             connection.execute(
-                "DELETE FROM receipt_items WHERE expense_id = ?", (expense_id,)
+                """
+                INSERT INTO receipt_items(
+                    expense_id, name, quantity, unit_price_kopecks, total_kopecks
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    expense_id,
+                    name,
+                    str(quantity) if quantity is not None else None,
+                    money_kopecks(getattr(item, "unit_price", None)),
+                    money_kopecks(getattr(item, "total", None)),
+                ),
             )
-            for item in items:
-                name = str(getattr(item, "name", "") or "").strip()
-                if not name:
-                    continue
-                quantity = getattr(item, "quantity", None)
-                connection.execute(
-                    """
-                    INSERT INTO receipt_items(
-                        expense_id, name, quantity, unit_price_kopecks, total_kopecks
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        expense_id,
-                        name,
-                        str(quantity) if quantity is not None else None,
-                        money_kopecks(getattr(item, "unit_price", None)),
-                        money_kopecks(getattr(item, "total", None)),
-                    ),
-                )
 
     def receipt_items(self, expense_id: int) -> list[ReceiptItemRow]:
         with self.connect() as connection:

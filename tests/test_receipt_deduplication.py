@@ -1,0 +1,476 @@
+import asyncio
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from family_finance import database
+from family_finance.config import Settings
+from family_finance.database import Ledger
+from family_finance.openai_receipts import ReceiptData, ReceiptItem
+from family_finance.telegram_api import TelegramBot
+
+
+AMOUNT = Decimal("125.50")
+ITEM = ReceiptItem("Покупка", Decimal("1"), AMOUNT, AMOUNT)
+DUPLICATE = "Этот чек уже зарегистрирован."
+PERIOD = {"start_iso": "2000-01-01", "end_iso": "2100-01-01"}
+
+
+def photo_message(sender, message_id, file_id, unique_id, *, chat_id=None, caption="Вика"):
+    return {
+        "message_id": message_id,
+        "from": {"id": sender},
+        "chat": {"id": sender if chat_id is None else chat_id},
+        "caption": caption,
+        "photo": [{"file_id": file_id, "file_unique_id": unique_id}],
+    }
+
+
+@pytest.fixture
+def photo_bot(tmp_path):
+    bots = []
+
+    def create(files, ledger=None):
+        settings = Settings(
+            telegram_bot_token="unused-test-token",
+            admin_telegram_id=1,
+            openai_api_key=None,
+            openai_model="unused-test-model",
+            database_path=tmp_path / "ledger.sqlite3",
+            receipts_dir=tmp_path / "receipts",
+        )
+        bot = TelegramBot(settings, ledger or Ledger(settings.database_path))
+        bots.append(bot)
+
+        async def telegram_file(method, *, file_id):
+            assert method == "getFile"
+            return {"file_path": f"photos/{file_id}.jpg"}
+
+        async def download(url):
+            name = Path(url).stem
+            return httpx.Response(200, content=files[name], request=httpx.Request("GET", url))
+
+        bot.api = AsyncMock(side_effect=telegram_file)
+        bot.client.get = AsyncMock(side_effect=download)
+        bot.send_message = AsyncMock()
+        bot.send_photo = AsyncMock()
+        bot._recognize_photo_receipt = AsyncMock(
+            return_value=(ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,)), "")
+        )
+        return bot
+
+    yield create
+    for bot in bots:
+        asyncio.run(bot.close())
+
+
+def register(ledger, **overrides):
+    fields = {
+        "chat_id": 11,
+        "message_id": 52,
+        "telegram_user_id": 11,
+        "file_unique_id": "telegram-photo",
+        "photo_sha256": sha256(b"photo").hexdigest(),
+        "beneficiary": "Вика",
+        "amount": AMOUNT,
+        "merchant": "Магазин",
+        "category": "питание",
+        "vehicle": None,
+        "payment_method": None,
+        "note": None,
+        "receipt_path": str(ledger.path.with_suffix(".jpg")),
+        "rejection_reason": None,
+        "status": "confirmed",
+        "items": (ITEM,),
+        "pending_settings": {},
+    }
+    return ledger.add_photo_receipt(**(fields | overrides))
+
+
+def row_counts(ledger):
+    with ledger.connect() as connection:
+        return tuple(
+            connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("expenses", "receipt_items", "receipt_photo_keys")
+        )
+
+
+def test_replayed_telegram_message_is_rejected_after_restart(photo_bot):
+    first = photo_bot({"first": b"original photo"})
+    first.ledger.upsert_user(
+        telegram_user_id=11, role="driver", display_name="Водитель", beneficiary=None
+    )
+    asyncio.run(first.handle_update({"update_id": 1, "message": photo_message(11, 52, "first", "id-1")}))
+
+    restarted = photo_bot({})
+    ledger = restarted.ledger
+    ledger.set_setting("pending_beneficiary:11", "Марик")
+    asyncio.run(restarted.handle_update({
+        "update_id": 2,
+        "message": photo_message(11, 52, "redelivery", "different-file-id"),
+    }))
+
+    restarted.send_message.assert_awaited_once_with(11, DUPLICATE)
+    restarted.api.assert_not_awaited()
+    restarted.send_photo.assert_not_awaited()
+    assert ledger.get_setting("pending_beneficiary:11") == "Марик"
+    assert row_counts(ledger) == (1, 1, 1)
+    original = ledger.get_expense(1)
+    assert Path(original.receipt_path).read_bytes() == b"original photo"
+    assert ledger.receipt_items(1)[0].total == AMOUNT
+
+
+def test_registry_persists_in_a_fresh_python_process(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    assert register(ledger).expense_id == 1
+    script = """
+import sys
+from pathlib import Path
+from family_finance.database import Ledger
+
+ledger = Ledger(Path(sys.argv[1]))
+assert ledger.has_photo_receipt(
+    chat_id=11, message_id=52, telegram_user_id=11, file_unique_id=None
+)
+assert ledger.has_photo_receipt(
+    chat_id=22, message_id=53, telegram_user_id=22, file_unique_id="telegram-photo"
+)
+assert ledger.has_photo_receipt(
+    chat_id=33, message_id=54, telegram_user_id=33, file_unique_id=None, photo_sha256=sys.argv[2]
+)
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", script, str(ledger.path), sha256(b"photo").hexdigest()],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize("match_key", ["file_unique_id", "sha256"])
+def test_photo_duplicate_across_senders_and_categories(photo_bot, match_key):
+    bot = photo_bot({"first": b"receipt", "second": b"receipt"})
+    ledger = bot.ledger
+    asyncio.run(bot.handle_photo(photo_message(11, 52, "first", "telegram-id")))
+    pending = {
+        "pending_beneficiary:22": "Автотранспорт",
+        "pending_children:22": "Егор|Марик",
+        "pending_vehicle:22": "Mercedes",
+        "pending_payment_method:22": "company_contract",
+    }
+    for key, value in pending.items():
+        ledger.set_setting(key, value)
+    unique_id = "telegram-id" if match_key == "file_unique_id" else "new-id"
+    asyncio.run(bot.handle_photo(photo_message(22, 53, "second", unique_id, caption="")))
+
+    assert bot.send_message.await_args.args == (22, DUPLICATE)
+    assert bot.api.await_count == (1 if match_key == "file_unique_id" else 2)
+    assert bot.client.get.await_count == bot.api.await_count
+    assert bot._recognize_photo_receipt.await_count == 1
+    assert bot.send_photo.await_count == 1
+    assert {key: ledger.get_setting(key) for key in pending} == pending
+    assert row_counts(ledger) == (1, 1, 1)
+    assert len(list(bot.settings.receipts_dir.iterdir())) == 1
+
+
+def test_distinct_photos_with_same_message_id_in_different_chats_warn_and_are_counted(photo_bot):
+    bot = photo_bot({"first": b"photo from group", "second": b"photo from private chat"})
+    asyncio.run(bot.handle_photo(photo_message(11, 50, "first", "group-id", chat_id=-200,
+                                               caption="Вика и Егор")))
+    asyncio.run(bot.handle_photo(photo_message(11, 50, "second", "private-id", caption="Марик")))
+
+    assert row_counts(bot.ledger) == (2, 2, 2)
+    assert "Возможный дубль" in bot.send_message.await_args.args[1]
+    assert "Возможный дубль" in bot.send_photo.await_args.args[2]
+    expenses, total, count = bot.ledger.report(**PERIOD)
+    assert total == AMOUNT * 2
+    assert count == 2
+    by_beneficiary = {expense.beneficiary: Path(expense.receipt_path) for expense in expenses}
+    assert by_beneficiary["Вика + Егор"].read_bytes() == b"photo from group"
+    assert by_beneficiary["Марик"].read_bytes() == b"photo from private chat"
+
+
+def test_parallel_handlers_keep_losing_senders_selection_and_only_one_photo(photo_bot):
+    bot = photo_bot({"first": b"same photo", "second": b"same photo"})
+    ledger = bot.ledger
+    ledger.set_setting("pending_beneficiary:11", "Вика")
+    ledger.set_setting("pending_beneficiary:22", "Егор")
+
+    async def deliver_concurrently():
+        ready = asyncio.Barrier(2)
+
+        async def recognize(path):
+            await ready.wait()
+            return ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,)), ""
+
+        bot._recognize_photo_receipt.side_effect = recognize
+        await asyncio.gather(
+            bot.handle_photo(photo_message(11, 1, "first", "first-id", caption="")),
+            bot.handle_photo(photo_message(22, 2, "second", "second-id", caption="")),
+        )
+
+    asyncio.run(asyncio.wait_for(deliver_concurrently(), timeout=5))
+
+    assert row_counts(ledger) == (1, 1, 1)
+    assert bot._recognize_photo_receipt.await_count == 2
+    assert bot.send_photo.await_count == 1
+    winner = ledger.get_expense(1).telegram_user_id
+    loser = 22 if winner == 11 else 11
+    assert ledger.get_setting(f"pending_beneficiary:{winner}") is None
+    assert ledger.get_setting(f"pending_beneficiary:{loser}") == {11: "Вика", 22: "Егор"}[loser]
+    bot.send_message.assert_any_await(loser, DUPLICATE)
+    assert len(list(bot.settings.receipts_dir.iterdir())) == 1
+
+
+@pytest.mark.parametrize("match_key", ["message", "file_unique_id", "sha256"])
+def test_simultaneous_sqlite_writers_share_uniqueness(tmp_path, match_key):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    other_ledger = Ledger(ledger.path)
+    other = {
+        "chat_id": 22,
+        "telegram_user_id": 22,
+        "message_id": 99,
+        "file_unique_id": "other-id",
+        "photo_sha256": sha256(b"other photo").hexdigest(),
+    }
+    if match_key == "message":
+        other.update(chat_id=11, message_id=52)
+    elif match_key == "file_unique_id":
+        other["file_unique_id"] = "telegram-photo"
+    else:
+        other["photo_sha256"] = sha256(b"photo").hexdigest()
+
+    ready = Barrier(2, timeout=5)
+
+    def submit(to_ledger, fields):
+        ready.wait()
+        return register(to_ledger, **fields)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(submit, ledger, {})
+        second = executor.submit(submit, other_ledger, other)
+        results = [first.result(timeout=10), second.result(timeout=10)]
+
+    assert sum(result.expense_id is not None for result in results) == 1
+    assert row_counts(Ledger(ledger.path)) == (1, 1, 1)
+
+
+@pytest.mark.parametrize(("chat_id", "message_id", "file_id", "digest"), [
+    (11, 52, "distinct-id", sha256(b"distinct").hexdigest()),
+    (22, 53, "telegram-photo", sha256(b"distinct").hexdigest()),
+    (22, 53, "distinct-id", sha256(b"photo").hexdigest()),
+])
+def test_sqlite_registry_enforces_each_key(tmp_path, chat_id, message_id, file_id, digest):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    assert register(ledger).expense_id == 1
+    other_expense_id = ledger.add_expense(telegram_user_id=22, beneficiary="Егор")
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+        with ledger.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO receipt_photo_keys(
+                    expense_id, chat_id, message_id, file_unique_id, photo_sha256
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (other_expense_id, chat_id, message_id, file_id, digest),
+            )
+    assert row_counts(ledger) == (2, 1, 1)
+
+
+@pytest.mark.parametrize("stage", [
+    "INSERT ON receipt_photo_keys",
+    "INSERT ON receipt_items WHEN NEW.name = 'Second item'",
+    "DELETE ON settings",
+])
+def test_failure_rolls_back_expense_items_keys_and_selection(tmp_path, stage):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    pending = {"pending_beneficiary:11": "Вика"}
+    ledger.set_setting("pending_beneficiary:11", "Вика")
+    with ledger.connect() as connection:
+        connection.execute(
+            f"CREATE TRIGGER reject_receipt BEFORE {stage} "
+            "BEGIN SELECT RAISE(ABORT, 'injected test failure'); END"
+        )
+    second_item = ReceiptItem("Second item", Decimal("1"), AMOUNT, AMOUNT)
+    with pytest.raises(sqlite3.IntegrityError, match="injected test failure"):
+        register(ledger, items=(ITEM, second_item), pending_settings=pending)
+    restored = Ledger(ledger.path)
+    assert row_counts(restored) == (0, 0, 0)
+    assert restored.get_setting("pending_beneficiary:11") == "Вика"
+    with restored.connect() as connection:
+        connection.execute("DROP TRIGGER reject_receipt")
+
+    retry = register(restored, items=(ITEM, second_item), pending_settings=pending)
+    assert retry.expense_id is not None
+    assert row_counts(restored) == (1, 2, 1)
+    assert restored.get_setting("pending_beneficiary:11") is None
+
+
+def test_failed_registration_cleans_only_its_staged_photo(photo_bot):
+    bot = photo_bot({"first": b"old photo", "second": b"new photo"})
+    asyncio.run(bot.handle_photo(photo_message(11, 52, "first", "old-id")))
+    ledger = bot.ledger
+    original = Path(ledger.get_expense(1).receipt_path)
+    with ledger.connect() as connection:
+        connection.execute(
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON receipt_items "
+            "BEGIN SELECT RAISE(ABORT, 'cannot save item'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="cannot save item"):
+        asyncio.run(bot.handle_photo(photo_message(22, 53, "second", "new-id")))
+    assert row_counts(ledger) == (1, 1, 1)
+    assert list(bot.settings.receipts_dir.iterdir()) == [original]
+    assert original.read_bytes() == b"old photo"
+
+
+def test_failed_telegram_reply_does_not_remove_committed_receipt(photo_bot):
+    bot = photo_bot({"first": b"photo"})
+    message = photo_message(11, 52, "first", "telegram-id")
+    bot.send_message.side_effect = RuntimeError("reply failed")
+    with pytest.raises(RuntimeError, match="reply failed"):
+        asyncio.run(bot.handle_photo(message))
+
+    restarted = photo_bot({})
+    asyncio.run(restarted.handle_photo(message))
+    restarted.send_message.assert_awaited_once_with(11, DUPLICATE)
+    assert row_counts(restarted.ledger) == (1, 1, 1)
+    assert Path(restarted.ledger.get_expense(1).receipt_path).read_bytes() == b"photo"
+
+
+def test_legacy_duplicates_and_missing_photos_are_safe_to_migrate(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    for name in ("first.jpg", "second.jpg"):
+        (tmp_path / name).write_bytes(b"identical historical photo")
+        ledger.add_expense(
+            telegram_user_id=11, beneficiary="Вика", amount=AMOUNT,
+            receipt_group="11:52", receipt_path=str(tmp_path / name), status="confirmed",
+        )
+    ledger.add_expense(
+        telegram_user_id=11, beneficiary="Вика", amount=AMOUNT,
+        receipt_group="11:53", receipt_path=str(tmp_path / "missing.jpg"), status="confirmed",
+    )
+    with ledger.connect() as connection:
+        connection.execute("DROP TABLE receipt_photo_keys")
+        connection.execute("DELETE FROM settings WHERE key = 'receipt_photo_hash_backfill_v1'")
+
+    migrated = Ledger(ledger.path)
+    assert row_counts(migrated) == (3, 0, 1)
+    assert migrated.has_photo_receipt(
+        chat_id=11, message_id=53, telegram_user_id=11, file_unique_id=None
+    )
+    assert not migrated.has_photo_receipt(
+        chat_id=-200, message_id=53, telegram_user_id=11, file_unique_id=None
+    )
+    duplicate = register(
+        migrated, chat_id=22, telegram_user_id=22,
+        photo_sha256=sha256(b"identical historical photo").hexdigest(),
+    )
+    assert duplicate.expense_id is None
+    assert row_counts(Ledger(ledger.path)) == (3, 0, 1)
+    assert migrated.report(**PERIOD)[1:] == (AMOUNT * 3, 2)
+    assert (tmp_path / "first.jpg").read_bytes() == (tmp_path / "second.jpg").read_bytes()
+
+
+def test_migration_from_schema_without_receipt_group(tmp_path):
+    db_path = tmp_path / "ledger.sqlite3"
+    photo_path = tmp_path / "old.jpg"
+    photo_path.write_bytes(b"old schema photo")
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE expenses (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                telegram_user_id INTEGER NOT NULL,
+                beneficiary TEXT NOT NULL,
+                amount_kopecks INTEGER,
+                merchant TEXT,
+                category TEXT,
+                receipt_path TEXT,
+                status TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO expenses VALUES
+                (1, '2026-01-01', 11, 'Вика', 12550, 'Магазин', 'питание', ?, 'confirmed')
+            """,
+            (str(photo_path),),
+        )
+
+    ledger = Ledger(db_path)
+    assert row_counts(ledger) == (1, 0, 1)
+    assert ledger.get_expense(1).receipt_group == "legacy-1"
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+    assert register(
+        ledger, photo_sha256=sha256(b"old schema photo").hexdigest()
+    ).expense_id is None
+
+
+@pytest.mark.parametrize(("age", "amount", "merchant", "warns"), [
+    (timedelta(hours=24), AMOUNT, "  МАГАЗИН\u00a0", True),
+    (timedelta(hours=24, seconds=1), AMOUNT, "Магазин", False),
+    (timedelta(seconds=-1), AMOUNT, "Магазин", False),
+    (timedelta(minutes=1), AMOUNT + Decimal("0.01"), "Магазин", False),
+    (timedelta(minutes=1), AMOUNT, "Другой продавец", False),
+    (timedelta(minutes=1), AMOUNT, "  ", False),
+    (timedelta(minutes=1), None, "Магазин", False),
+])
+def test_probable_duplicate_window_and_false_matches(tmp_path, monkeypatch, age, amount, merchant, warns):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(database, "datetime", FrozenDateTime)
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    other_zone = timezone(timedelta(hours=3))
+    old_date = (FrozenDateTime.now() - age).astimezone(other_zone)
+    ledger.add_expense(
+        telegram_user_id=22, beneficiary="Егор", amount=amount, merchant=merchant,
+        status="confirmed", created_at=old_date.isoformat(),
+    )
+    receipt = register(ledger)
+    assert receipt.expense_id is not None
+    assert receipt.possible_duplicate is warns
+    assert row_counts(ledger) == (2, 1, 1)
+
+
+def test_photo_deduplication_preserves_assistant_and_vehicle_accounting(photo_bot):
+    bot = photo_bot({"assistant": b"office lunch", "vehicle": b"repair bill"})
+    ledger = bot.ledger
+    ledger.upsert_user(
+        telegram_user_id=11, role="assistant", display_name="Помощник", beneficiary=None
+    )
+    ledger.set_setting("pending_beneficiary:11", "Офис")
+    ledger.add_cash_movement(telegram_user_id=11, kind="transfer", amount=Decimal("1000"))
+    asyncio.run(bot.handle_photo(photo_message(11, 52, "assistant", "assistant-id", caption="Обед")))
+    asyncio.run(bot.handle_photo(photo_message(22, 53, "vehicle", "vehicle-id",
+                                              caption="Мойка Mercedes, безнал")))
+    ledger.set_setting("pending_beneficiary:11", "Обучение")
+    asyncio.run(bot.handle_photo(photo_message(11, 54, "vehicle", "vehicle-id", caption="Поездка")))
+    asyncio.run(bot.handle_photo(photo_message(22, 55, "assistant", "assistant-id", caption="Егор")))
+
+    assert row_counts(ledger) == (2, 2, 2)
+    assert ledger.get_setting("pending_beneficiary:11") == "Обучение"
+    assert ledger.assistant_balance(11) == Decimal("1000") - AMOUNT
+    personal, personal_total, count = ledger.report(**PERIOD)
+    assert (personal_total, count) == (AMOUNT, 1)
+    assert [expense.beneficiary for expense in personal] == ["Офис"]
+    company, company_total = ledger.company_contract_report(**PERIOD)
+    assert company_total == AMOUNT
+    assert [(expense.beneficiary, expense.vehicle) for expense in company] == [
+        ("Автотранспорт", "Mercedes")
+    ]
