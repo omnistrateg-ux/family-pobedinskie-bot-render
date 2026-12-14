@@ -998,6 +998,13 @@ class TelegramBot:
         )
         return len(normalized) >= 8 and any(marker in normalized for marker in markers)
 
+    @staticmethod
+    def context_has_accounting_records(context: list[dict[str, object]]) -> bool:
+        return any(
+            row.get("record_type") in {"expense", "cash_movement"}
+            for row in context
+        )
+
     async def explain_receipt_status(self, chat_id: int, expense: Expense) -> None:
         sender = self.ledger.get_user(expense.telegram_user_id)
         sender_name = sender.display_name if sender else str(expense.telegram_user_id)
@@ -1061,10 +1068,12 @@ class TelegramBot:
             start_iso=period[0].isoformat(timespec="seconds") if period else None,
             end_iso=period[1].isoformat(timespec="seconds") if period else None,
         )
-        if receipt_id is not None and not context:
+        if receipt_id is not None and not any(
+            row.get("record_type") == "expense" for row in context
+        ):
             await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
             return
-        if period and not context:
+        if period and not self.context_has_accounting_records(context):
             await self.send_message(
                 chat_id,
                 f"За {period[2]} сохранённых расходов и движений денег нет.",

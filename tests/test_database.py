@@ -386,6 +386,19 @@ def test_owner_memory_skips_buttons_and_detects_rules():
     assert TelegramBot.owner_text_is_instruction("Сколько было за месяц?") is False
 
 
+def test_owner_memory_is_not_counted_as_period_accounting_data():
+    memory_only = [
+        {
+            "record_type": "owner_message",
+            "text": "Банковские слипы тоже считаются чеками",
+        }
+    ]
+    with_expense = [*memory_only, {"record_type": "expense", "amount": "100"}]
+
+    assert TelegramBot.context_has_accounting_records(memory_only) is False
+    assert TelegramBot.context_has_accounting_records(with_expense) is True
+
+
 def test_today_question_uses_moscow_calendar_date():
     now_utc = datetime(2026, 12, 13, 22, 30, tzinfo=timezone.utc)
     start, end, label = TelegramBot.question_period_bounds(
