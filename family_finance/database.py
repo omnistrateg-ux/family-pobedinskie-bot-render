@@ -564,13 +564,24 @@ class Ledger:
         return [self._expense_from_row(row) for row in rows]
 
     def finance_question_context(
-        self, *, receipt_id: int | None = None, limit: int = 500
+        self,
+        *,
+        receipt_id: int | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        limit: int = 500,
     ) -> list[dict[str, object]]:
-        filters = ["status = 'confirmed'"]
+        filters = ["expenses.status = 'confirmed'"]
         params: list[object] = []
         if receipt_id is not None:
-            filters.append("id = ?")
+            filters.append("expenses.id = ?")
             params.append(receipt_id)
+        if start_iso is not None:
+            filters.append("datetime(expenses.created_at) >= datetime(?)")
+            params.append(start_iso)
+        if end_iso is not None:
+            filters.append("datetime(expenses.created_at) < datetime(?)")
+            params.append(end_iso)
         where = " AND ".join(filters)
         with self.connect() as connection:
             rows = connection.execute(
@@ -626,17 +637,25 @@ class Ledger:
                     }
                 )
             if receipt_id is None:
+                movement_filters = ["cash_movements.status = 'confirmed'"]
+                movement_params: list[object] = []
+                if start_iso is not None:
+                    movement_filters.append("datetime(cash_movements.created_at) >= datetime(?)")
+                    movement_params.append(start_iso)
+                if end_iso is not None:
+                    movement_filters.append("datetime(cash_movements.created_at) < datetime(?)")
+                    movement_params.append(end_iso)
                 movement_rows = connection.execute(
-                    """
+                    f"""
                     SELECT cash_movements.*, bot_users.display_name AS sender_name
                     FROM cash_movements
                     LEFT JOIN bot_users
                       ON bot_users.telegram_user_id = cash_movements.telegram_user_id
-                    WHERE cash_movements.status = 'confirmed'
+                    WHERE {' AND '.join(movement_filters)}
                     ORDER BY cash_movements.created_at DESC, cash_movements.id DESC
                     LIMIT ?
                     """,
-                    (limit,),
+                    [*movement_params, limit],
                 ).fetchall()
                 result.extend(
                     {
@@ -707,8 +726,8 @@ class Ledger:
         limit: int = 20,
     ) -> tuple[list[Expense], Decimal, int]:
         filters = [
-            "created_at >= ?",
-            "created_at < ?",
+            "datetime(created_at) >= datetime(?)",
+            "datetime(created_at) < datetime(?)",
             "status = 'confirmed'",
             "amount_kopecks - refunded_kopecks > 0",
         ]
@@ -925,7 +944,8 @@ class Ledger:
                 SELECT kind, COALESCE(SUM(amount_kopecks), 0) AS total
                 FROM cash_movements
                 WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND created_at >= ? AND created_at < ?
+                  AND datetime(created_at) >= datetime(?)
+                  AND datetime(created_at) < datetime(?)
                 GROUP BY kind
                 """,
                 (telegram_user_id, start_iso, end_iso),
@@ -936,7 +956,8 @@ class Ledger:
                        COUNT(*) AS count
                 FROM expenses
                 WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND created_at >= ? AND created_at < ?
+                  AND datetime(created_at) >= datetime(?)
+                  AND datetime(created_at) < datetime(?)
                   AND amount_kopecks - refunded_kopecks > 0
                 """,
                 (telegram_user_id, start_iso, end_iso),

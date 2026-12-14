@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from family_finance.database import Ledger
@@ -234,6 +235,42 @@ def test_owner_can_reference_receipt_in_natural_russian():
     assert TelegramBot.receipt_id_from_text("Расшифруй чек №104") == 104
     assert TelegramBot.asks_to_show_receipt("Покажи чек номер четыре") is True
     assert TelegramBot.asks_to_show_receipt("Почему в чеке №4 такая сумма?") is False
+
+
+def test_today_question_uses_moscow_calendar_date():
+    now_utc = datetime(2026, 12, 13, 22, 30, tzinfo=timezone.utc)
+    start, end, label = TelegramBot.question_period_bounds(
+        "Сегодня 14.12, а ты показываешь 13.12", now=now_utc
+    )
+
+    assert start.isoformat() == "2026-12-14T00:00:00+03:00"
+    assert end.isoformat() == "2026-12-15T00:00:00+03:00"
+    assert label == "сегодня, 14.12.2026"
+
+
+def test_finance_context_filters_dates_across_timezones(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    included = ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Личное",
+        amount=Decimal("100"),
+        status="confirmed",
+        created_at="2026-12-13T23:30:00+00:00",
+    )
+    ledger.add_expense(
+        telegram_user_id=222,
+        beneficiary="Личное",
+        amount=Decimal("200"),
+        status="confirmed",
+        created_at="2026-12-13T20:00:00+03:00",
+    )
+
+    context = ledger.finance_question_context(
+        start_iso="2026-12-14T00:00:00+03:00",
+        end_iso="2026-12-15T00:00:00+03:00",
+    )
+
+    assert [row["receipt_id"] for row in context] == [included]
 
 
 def test_report_filters_driver_period_and_confirmed_receipts(tmp_path):

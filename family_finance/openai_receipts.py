@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -141,6 +143,7 @@ async def answer_finance_question(
     api_key: str,
     model: str,
 ) -> str:
+    today_moscow = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
     payload = {
         "model": model,
         "input": [
@@ -159,7 +162,11 @@ async def answer_finance_question(
                             "transfer — перевод владельца, accounting — деньги из бухгалтерии, "
                             "refund_card — возврат на карту, opening_balance — начальный остаток. "
                             "Суммируй подходящие записи, когда вопрос касается переводов или "
-                            "остатка. Отвечай обычным текстом без Markdown и звёздочек."
+                            "остатка. Отвечай обычным текстом без Markdown и звёздочек. "
+                            f"Сегодня по московскому времени {today_moscow}. Слово «сегодня» "
+                            "всегда означает именно эту календарную дату. Не подменяй её датой "
+                            "самой свежей записи. Если за запрошенный период данных нет, прямо "
+                            "скажи, что сохранённых расходов нет."
                         ),
                     }
                 ],

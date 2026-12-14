@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -27,6 +28,7 @@ ASSISTANT_CATEGORIES = (
     "Сиделка",
 )
 MENU_REFRESH_VERSION = "2026-12-13-owner-inline-menu-v2"
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 
 class TelegramBot:
@@ -394,7 +396,7 @@ class TelegramBot:
 
     @staticmethod
     def period_bounds(code: str) -> tuple[datetime, datetime, str]:
-        now = datetime.now().astimezone()
+        now = datetime.now(MOSCOW_TZ)
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         end = today + timedelta(days=1)
         if code == "today":
@@ -409,6 +411,36 @@ class TelegramBot:
             start = today - timedelta(days=29)
             return start, end, f"{start:%d.%m.%Y}–{today:%d.%m.%Y}"
         raise ValueError(f"Unknown period: {code}")
+
+    @staticmethod
+    def question_period_bounds(
+        text: str, *, now: datetime | None = None
+    ) -> tuple[datetime, datetime, str] | None:
+        current = (now or datetime.now(MOSCOW_TZ)).astimezone(MOSCOW_TZ)
+        today = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        normalized = text.lower().replace("ё", "е")
+        if "сегодня" in normalized:
+            return today, today + timedelta(days=1), f"сегодня, {today:%d.%m.%Y}"
+        if "вчера" in normalized:
+            day = today - timedelta(days=1)
+            return day, day + timedelta(days=1), f"вчера, {day:%d.%m.%Y}"
+
+        match = re.search(
+            r"(?:\bза\b|\bна\b)\s*(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?",
+            normalized,
+        )
+        if not match:
+            return None
+        day, month = int(match.group(1)), int(match.group(2))
+        year_raw = match.group(3)
+        year = current.year if not year_raw else int(year_raw)
+        if year < 100:
+            year += 2000
+        try:
+            start = datetime(year, month, day, tzinfo=MOSCOW_TZ)
+        except ValueError:
+            return None
+        return start, start + timedelta(days=1), start.strftime("%d.%m.%Y")
 
     def owner_target_name(self, target: str) -> str:
         if target == "all":
@@ -773,14 +805,32 @@ class TelegramBot:
         if not self.settings.openai_api_key:
             await self.send_message(chat_id, "OpenAI API пока не подключён.")
             return
-        context = self.ledger.finance_question_context(receipt_id=receipt_id)
+        period = (
+            self.question_period_bounds(question) if receipt_id is None else None
+        )
+        context = self.ledger.finance_question_context(
+            receipt_id=receipt_id,
+            start_iso=period[0].isoformat(timespec="seconds") if period else None,
+            end_iso=period[1].isoformat(timespec="seconds") if period else None,
+        )
         if receipt_id is not None and not context:
             await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
+            return
+        if period and not context:
+            await self.send_message(
+                chat_id,
+                f"За {period[2]} сохранённых расходов и движений денег нет.",
+                self.owner_home_keyboard(),
+            )
             return
         await self.send_message(chat_id, "Считаю по сохранённым чекам…")
         try:
             answer = await answer_finance_question(
-                question,
+                (
+                    question
+                    if not period
+                    else f"{question}\nТочный запрошенный период: {period[2]}."
+                ),
                 context=context,
                 api_key=self.settings.openai_api_key,
                 model=self.settings.openai_model,
