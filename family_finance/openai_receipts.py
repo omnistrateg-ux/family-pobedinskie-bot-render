@@ -75,7 +75,7 @@ async def recognize_receipt(
                         "text": (
                             "Распознай документ об оплате. Верни только JSON без markdown: "
                             '{"is_receipt": true или false, "amount": число или null, '
-                            '"merchant": строка или null, '
+                            '"bank_total": число или null, "merchant": строка или null, '
                             '"category": одна из ["питание","спорт","одежда","образование",'
                             '"развлечения","транспорт","автотранспорт","здоровье","дом","другое"], '
                             '"items": [{"name": строка, "quantity": число или null, '
@@ -94,7 +94,11 @@ async def recognize_receipt(
                             "«Итого по работам» или иной промежуточный итог. Если две "
                             "платёжные строки повторяют одну сумму, это дополнительное "
                             "подтверждение итоговой суммы. Ремонт и обслуживание автомобиля "
-                            "относи к категории «автотранспорт»."
+                            "относи к категории «автотранспорт». В bank_total укажи только явно "
+                            "напечатанный итог списания с банковского счёта отправителя "
+                            "с учётом комиссии. Для остальных документов верни null. "
+                            "Если есть сумма перевода, комиссия и Итого, используй Итого "
+                            "для amount и bank_total. Не добавляй комиссию к итогу повторно."
                             + remembered_rules
                         ),
                     },
@@ -138,7 +142,8 @@ async def recognize_receipt(
             category=None,
             items=(),
         )
-    amount = _decimal_or_none(parsed.get("amount"))
+    total = _item_money(parsed.get("bank_total"))
+    amount = total if total is not None and total > 0 else _decimal_or_none(parsed.get("amount"))
     items: list[ReceiptItem] = []
     for raw_item in parsed.get("items") or []:
         if not isinstance(raw_item, dict):

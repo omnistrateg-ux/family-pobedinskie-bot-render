@@ -18,6 +18,7 @@ import httpx
 from .config import Settings
 from .database import Expense, Ledger
 from .money import kopecks
+from .reconciliation import reconcile
 from .local_receipts import recognize_receipt_locally
 from .openai_receipts import ReceiptData, answer_finance_question, recognize_receipt
 
@@ -2605,6 +2606,22 @@ class TelegramBot:
         await self.api("deleteWebhook", drop_pending_updates=False)
         await self.refresh_role_menus_once()
         await self.prompt_unallocated_receipts()
+        task = asyncio.create_task(self._daily_reconciliation())
+        try:
+            await self._poll_updates()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _daily_reconciliation(self) -> None:
+        while True:
+            try:
+                await reconcile(self, datetime.now(MOSCOW_TZ))
+            except Exception:
+                LOGGER.exception("Could not start daily reconciliation")
+            await asyncio.sleep(60)
+
+    async def _poll_updates(self) -> None:
         while True:
             try:
                 updates = await self.api(

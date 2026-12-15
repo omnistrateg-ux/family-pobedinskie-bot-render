@@ -102,6 +102,24 @@ def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
         if plausible:
             amount = max(plausible)
 
+    # Prefer the printed debit only when the transfer and fee corroborate it.
+    def field(pattern: str) -> Decimal | None:
+        for index, line in enumerate(cleaned):
+            match = re.match(pattern, line.upper())
+            if match:
+                values = _labelled_values(cleaned, index, match[0])
+                if values:
+                    return values[0]
+        return None
+
+    if any(line.upper().startswith("КОМИССИЯ") for line in cleaned):
+        fee = field(r"КОМИССИЯ(?=[: =]|$)")
+        transfer = field(r"СУММА(?: ПЕРЕВОДА)?(?=[: =]|$)")
+        total = field(r"ИТОГО?(?=[: =]|$)")
+        if (fee and fee > 0 and transfer and transfer > 0 and total == transfer + fee
+                and amount in (transfer, total)):
+            amount = total
+
     if amount is not None and (amount <= 0 or amount.as_tuple().exponent < -2):
         amount = None
 
