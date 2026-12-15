@@ -548,7 +548,10 @@ class TelegramBot:
         normalized = text.lower().replace("ё", "е")
         if "сегодня" in normalized:
             return today, today + timedelta(days=1), f"сегодня, {today:%d.%m.%Y}"
-        if "вчера" in normalized:
+        if re.search(r"\bпозавчера(?:шн\w*)?\b", normalized):
+            day = today - timedelta(days=2)
+            return day, day + timedelta(days=1), f"позавчера, {day:%d.%m.%Y}"
+        if re.search(r"\bвчера(?:шн\w*)?\b", normalized):
             day = today - timedelta(days=1)
             return day, day + timedelta(days=1), f"вчера, {day:%d.%m.%Y}"
 
@@ -648,8 +651,10 @@ class TelegramBot:
             f"Получила переводами: {money(summary['transfer'])}\n"
             f"Взяла из бухгалтерии: {money(summary['accounting'])}\n"
             f"Возвраты на карту: {money(summary['refund'])}\n"
-            f"Фактически потрачено: {money(summary['spent'])}\n"
-            f"Чеков: {summary['count']}\n\n"
+            f"Списано по чекам до возвратов: {money(summary['spent'])}\n"
+            f"Чеков: {summary['count']}\n"
+            f"Корректировка по остаткам: {money(summary['adjustment'])}\n"
+            f"Остаток на конец периода: {money(summary['closing'])}\n\n"
             f"Текущий остаток: {money(summary['balance'])}",
             {
                 "inline_keyboard": [
@@ -777,7 +782,7 @@ class TelegramBot:
         if show_receipts and expenses:
             lines.append("\nПоследние чеки:")
             for expense in expenses:
-                created = datetime.fromisoformat(expense.created_at)
+                created = datetime.fromisoformat(expense.created_at).astimezone(MOSCOW_TZ)
                 amount = (
                     f"{expense.net_amount:,.2f} ₽".replace(",", " ")
                     if expense.net_amount is not None
@@ -837,7 +842,7 @@ class TelegramBot:
         if not expense:
             await self.send_message(chat_id, "Чек не найден.")
             return
-        created = datetime.fromisoformat(expense.created_at)
+        created = datetime.fromisoformat(expense.created_at).astimezone(MOSCOW_TZ)
         amount = (
             f"{expense.amount:,.2f} ₽".replace(",", " ")
             if expense.amount is not None
@@ -852,6 +857,11 @@ class TelegramBot:
             f"Магазин: {expense.merchant or 'не распознан'}\n"
             f"Категория: {expense.category or 'не определена'}"
         )
+        if expense.refunded and expense.net_amount is not None:
+            caption += (
+                f"\nВозвращено: {expense.refunded:,.2f} ₽"
+                f"\nИтого расходом: {expense.net_amount:,.2f} ₽"
+            ).replace(",", " ")
         if expense.vehicle:
             caption += f"\nАвтомобиль: {expense.vehicle}"
         if expense.payment_method:
@@ -907,7 +917,7 @@ class TelegramBot:
             ["Дата", "Чек №", "Сумма", "Магазин", "Отправитель", "Автомобиль", "Описание"]
         )
         for expense in expenses:
-            created = datetime.fromisoformat(expense.created_at)
+            created = datetime.fromisoformat(expense.created_at).astimezone(MOSCOW_TZ)
             writer.writerow(
                 [
                     created.strftime("%d.%m.%Y"),
@@ -1144,7 +1154,10 @@ class TelegramBot:
         ):
             await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
             return
-        if period and not self.context_has_accounting_records(context):
+        if period and not self.context_has_accounting_records(context) and not (
+            re.search(r"остат|баланс", question, re.IGNORECASE)
+            and any(row.get("record_type") == "assistant_balance" for row in context)
+        ):
             await self.send_message(
                 chat_id,
                 f"За {period[2]} сохранённых расходов и движений денег нет.",
@@ -1211,6 +1224,7 @@ class TelegramBot:
         data = str(callback.get("data", ""))
         chat_id = int(callback.get("message", {}).get("chat", {}).get("id", self.owner_id()))
         await self.api("answerCallbackQuery", callback_query_id=callback["id"])
+        self.ledger.clear_owner_input(int(callback["from"]["id"]))
         if data == "owner:panel":
             await self.send_owner_panel(chat_id)
             return
@@ -1361,8 +1375,8 @@ class TelegramBot:
             )
             return True
         try:
-            start = datetime.strptime(match.group(1), "%d.%m.%Y").astimezone()
-            last_day = datetime.strptime(match.group(2), "%d.%m.%Y").astimezone()
+            start = datetime.strptime(match.group(1), "%d.%m.%Y").replace(tzinfo=MOSCOW_TZ)
+            last_day = datetime.strptime(match.group(2), "%d.%m.%Y").replace(tzinfo=MOSCOW_TZ)
         except ValueError:
             await self.send_message(chat_id, "Такой даты не существует. Проверьте числа.")
             return True
@@ -2163,7 +2177,7 @@ class TelegramBot:
             return
         if data.startswith("refund:"):
             user = self.ledger.get_user(user_id)
-            if not user or user.role != "assistant":
+            if not user or not user.active or user.role != "assistant":
                 await self.api(
                     "answerCallbackQuery",
                     callback_query_id=callback["id"],
@@ -2173,7 +2187,11 @@ class TelegramBot:
                 return
             expense_id = int(data.removeprefix("refund:"))
             expense = self.ledger.get_expense(expense_id)
-            if not expense or expense.telegram_user_id != user_id:
+            if (
+                not expense or expense.telegram_user_id != user_id
+                or expense.payment_method == "company_contract"
+                or expense.status != "confirmed" or not expense.net_amount
+            ):
                 await self.api(
                     "answerCallbackQuery",
                     callback_query_id=callback["id"],
@@ -2315,6 +2333,8 @@ class TelegramBot:
         user_id = int(message["from"]["id"])
         text = str(message.get("text", ""))
         if text.startswith("/start"):
+            if self.is_owner(user_id):
+                self.ledger.clear_owner_input(user_id)
             await self.handle_start(message)
             return
         if not self.is_allowed(user_id):
@@ -2329,6 +2349,13 @@ class TelegramBot:
         if text and self.ledger.finance_event_seen(event_key):
             await self.send_message(chat_id, DUPLICATE_OPERATION_TEXT)
             return
+        if self.is_owner(user_id) and (
+            text.startswith("/") or text.strip() in {
+                "📊 Кабинет владельца", "📊 Расходы", "💬 Вопрос", "💬 Спросить бухгалтера",
+                "ℹ️ Помощь", "🧾 Новый чек",
+            }
+        ):
+            self.ledger.clear_owner_input(user_id)
         if self.is_owner(user_id) and self.should_remember_owner_text(text):
             self.ledger.add_owner_message(
                 telegram_user_id=user_id,
@@ -2380,6 +2407,7 @@ class TelegramBot:
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.strip() else ""
         operation_buttons = {
             "💳 Получила перевод", "🏢 Взяла из бухгалтерии", "↩️ Возврат на карту",
+            "💰 Мой остаток", "ℹ️ Помощь", *ASSISTANT_CATEGORIES,
         }
         if (
             user and user.role == "assistant" and text
@@ -2420,8 +2448,10 @@ class TelegramBot:
             else None
         )
         if custom_target and text:
-            await self.handle_custom_period(chat_id, user_id, text, custom_target)
-            return
+            if re.match(r"\s*\d{1,2}[./-]\d", text):
+                await self.handle_custom_period(chat_id, user_id, text, custom_target)
+                return
+            self.ledger.delete_setting(f"owner_custom_target:{user_id}")
         if command == "/help":
             await self.handle_help(chat_id, user_id)
         elif command == "/drivers":
@@ -2505,8 +2535,8 @@ class TelegramBot:
                 )
         elif user and user.role == "assistant" and text.strip() in ASSISTANT_CATEGORIES:
             category_label = text.strip()
-            self.ledger.delete_setting(f"pending_children:{user_id}")
-            self.ledger.set_setting(f"pending_beneficiary:{user_id}", category_label)
+            if not self.ledger.select_finance_operation(event_key, user_id, category=category_label):
+                return
             await self.send_message(
                 chat_id,
                 f"Выбран раздел «{category_label}». Теперь отправьте фото чека "

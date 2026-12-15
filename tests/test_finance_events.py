@@ -405,3 +405,280 @@ def test_invalid_recognized_amount_leaves_selection_and_balance(bot, monkeypatch
     assert bot.ledger.get_expense(1).status == "rejected"
     assert bot.ledger.get_setting("pending_beneficiary:2") == "Офис"
     assert bot.ledger.assistant_balance(2) == 0
+
+
+@pytest.mark.parametrize("opening", ["0", "-1500.25"])
+def test_import_opening_balance_and_moscow_timestamp(bot, monkeypatch, opening):
+    monkeypatch.setattr(importer, "load_settings", lambda: bot.settings)
+    report = dict(
+        assistant_id=2, source_name="november",
+        incomes=[
+            dict(kind="opening_balance", amount=opening, date="2026-11-30", source_row=1),
+            dict(kind="transfer", amount=200, date="2026-11-30T23:59", source_row=2),
+        ],
+        expenses=[
+            dict(beneficiary="Офис", amount=50, date="2026-11-30T22:00", source_row=3),
+            dict(beneficiary="Офис", amount=20, date="2026-11-30T22:00Z", source_row=4),
+        ],
+    )
+    for _ in range(2):
+        monkeypatch.setattr(importer.sys, "stdin", io.StringIO(json.dumps(report)))
+        importer.main()
+    summary = bot.ledger.assistant_summary(2, "2026-11-01T00:00+03:00", "2026-12-01T00:00+03:00")
+    assert summary["spent"] == 50
+    assert summary["opening"] == 0
+    assert summary["adjustment"] == Decimal(opening)
+    assert summary["transfer"] == 200
+    assert summary["balance"] == Decimal(opening) + 130
+
+
+@pytest.mark.parametrize("kind, amount", [("перевод", 500), ("transfer", 0), ("accounting", -50)])
+def test_bad_income_rejected_before_first_row(bot, monkeypatch, kind, amount):
+    monkeypatch.setattr(importer, "load_settings", lambda: bot.settings)
+    report = dict(assistant_id=2, source_name="report", incomes=[
+        dict(kind="transfer", amount=100, date="2026-01-01", source_row=1),
+        dict(kind=kind, amount=amount, date="2026-01-02", source_row=2),
+    ])
+    monkeypatch.setattr(importer.sys, "stdin", io.StringIO(json.dumps(report)))
+    with pytest.raises(ValueError, match="строка 2"):
+        importer.main()
+    assert bot.ledger.assistant_balance(2) == 0
+
+
+@pytest.mark.parametrize("refund", [False, True])
+def test_assistant_can_navigate_while_waiting_for_amount(bot, refund):
+    receipt = expense(bot.ledger)
+    if refund:
+        bot.ledger.set_setting("pending_refund_expense:2", str(receipt))
+    else:
+        send(bot, 1, "💳 Получила перевод")
+    send(bot, 2, "💰 Мой остаток")
+    assert "Текущий остаток" in bot.send_message.await_args.args[1]
+    send(bot, 3, "ℹ️ Помощь")
+    assert "Введите сумму" not in bot.send_message.await_args.args[1]
+    send(bot, 4, "Сиделка")
+    assert bot.ledger.get_setting("pending_beneficiary:2") == "Сиделка"
+    assert bot.ledger.get_setting("pending_cash_kind:2") is None
+    assert bot.ledger.get_setting("pending_refund_expense:2") is None
+    send(bot, 5, "💳 Получила перевод")
+    send(bot, 4, "Сиделка")
+    assert bot.ledger.get_setting("pending_cash_kind:2") == "transfer"
+    assert bot.ledger.assistant_balance(2) == -500
+
+
+def test_inactive_assistant_cannot_select_refund(bot):
+    receipt = expense(bot.ledger)
+    bot.ledger.deactivate_user(2)
+    asyncio.run(bot.handle_callback({
+        "id": "stale", "from": {"id": 2}, "message": {"chat": {"id": 2}},
+        "data": f"refund:{receipt}",
+    }))
+    assert bot.ledger.get_setting("pending_refund_expense:2") is None
+    assert not bot.ledger.finance_event_seen("callback:stale")
+    bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("refund", ["100.01", "500"])
+def test_receipt_card_explains_net_expense(bot, refund):
+    receipt = expense(bot.ledger)
+    bot.ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal(refund))
+    asyncio.run(bot.send_owner_receipt(1, receipt))
+    text = bot.send_message.await_args_list[0].args[1]
+    assert "Сумма: 500.00 ₽" in text
+    assert f"Возвращено: {Decimal(refund):.2f} ₽" in text
+    assert f"Итого расходом: {500 - Decimal(refund):.2f} ₽" in text
+
+
+def test_large_aggregates_remain_exact(bot):
+    ledger = bot.ledger
+    amount = Decimal("92233720368547758.07")
+    for _ in range(2):
+        ledger.add_expense(
+            telegram_user_id=2, beneficiary="Офис", amount=amount, status="confirmed"
+        )
+    period = dict(start_iso="2000-01-01", end_iso="2100-01-01")
+    assert ledger.report(**period)[1:] == (amount * 2, 2)
+    assert ledger.month_summary() == [("Офис", amount * 2, 2)]
+    assert ledger.assistant_balance(2) == -amount * 2
+    for _ in range(2):
+        ledger.add_cash_movement(telegram_user_id=2, kind="transfer", amount=amount)
+    summary = ledger.assistant_summary(2, **period)
+    assert summary["transfer"] == summary["spent"] == amount * 2
+    assert summary["balance"] == 0
+    context = ledger.finance_question_context(**period, limit=1)
+    movement = next(row for row in context if row["record_type"] == "cash_movement_summary")
+    assert Decimal(movement["total"]) == amount * 2
+
+
+def test_custom_period_uses_moscow_midnight(bot):
+    bot.send_owner_report = AsyncMock()
+    asyncio.run(bot.handle_custom_period(1, 1, "01.12.2026–13.12.2026", "all"))
+    start, end = bot.send_owner_report.await_args.args[2:4]
+    assert start.isoformat() == "2026-12-01T00:00:00+03:00"
+    assert end.isoformat() == "2026-12-14T00:00:00+03:00"
+
+
+def test_old_import_dates_migrate_once_and_keep_deduplication(bot):
+    ledger = bot.ledger
+    fields = dict(source_name="old", telegram_user_id=2, amount=Decimal(100), note=None)
+    ledger.import_cash_movement(
+        source_key="opening", source_row=1, created_at="2026-11-30T22:00",
+        kind="opening_balance", **fields,
+    )
+    ledger.import_expense(
+        source_key="expense", source_row=2, created_at="2026-11-30T23:59",
+        beneficiary="Офис", **fields,
+    )
+    with ledger.connect() as conn:
+        conn.execute("DELETE FROM settings WHERE key='import_dates_moscow_v1'")
+        conn.execute("UPDATE expenses SET created_at='2026-11-30T23:59'")
+        conn.execute("UPDATE cash_movements SET created_at='2026-11-30T22:00'")
+    for _ in range(2):
+        ledger = Ledger(ledger.path)
+        summary = ledger.assistant_summary(2, "2026-11-01T00:00+03:00", "2026-12-01T00:00+03:00")
+        assert summary["spent"] == summary["adjustment"] == 100
+        assert ledger.import_expense(
+            source_key="expense", source_row=2, created_at="2026-11-30T23:59",
+            beneficiary="Офис", **fields,
+        ) is None
+
+
+def test_receipt_dates_use_moscow_across_month_boundary(bot):
+    receipt = bot.ledger.add_expense(
+        telegram_user_id=2, beneficiary="Автотранспорт", amount=Decimal(100),
+        vehicle="Mercedes", payment_method="company_contract", status="confirmed",
+        created_at="2026-11-30T21:30:00Z",
+    )
+    asyncio.run(bot.send_owner_receipt(1, receipt))
+    assert "01.12.2026 00:30" in bot.send_message.await_args_list[0].args[1]
+    assert bot.ledger.finance_question_context()[0]["available_months"][0]["month"] == "2026-12"
+
+
+@pytest.mark.parametrize("action", ["owner:panel", "owner:ask", "/summary", "Сколько за месяц?"])
+def test_owner_can_exit_custom_period(bot, action):
+    bot.ledger.set_setting("owner_custom_target:1", "all")
+    bot.send_owner_panel = AsyncMock()
+    bot.handle_owner_finance_question = AsyncMock()
+    if action.startswith("owner:"):
+        asyncio.run(bot.handle_callback({
+            "from": {"id": 1}, "message": {"chat": {"id": 1}}, "id": "test", "data": action,
+        }))
+    else:
+        asyncio.run(bot.handle_update({"message": {
+            "message_id": 1, "from": {"id": 1}, "chat": {"id": 1}, "text": action,
+        }}))
+    assert bot.ledger.get_setting("owner_custom_target:1") is None
+
+
+@pytest.mark.parametrize("old_mode", ["owner:ask", "owner:ask_sender:5", "owner:ask_receipt:5"])
+def test_period_never_goes_to_an_unfinished_question(bot, old_mode):
+    bot.send_owner_report = AsyncMock()
+    bot.handle_owner_finance_question = AsyncMock()
+    bot.relay_owner_question_to_sender = AsyncMock()
+    for data in (old_mode, "owner:custom:all"):
+        asyncio.run(bot.handle_callback({
+            "from": {"id": 1}, "message": {"chat": {"id": 1}}, "id": data, "data": data,
+        }))
+    asyncio.run(bot.handle_update({"message": {
+        "message_id": 1, "from": {"id": 1}, "chat": {"id": 1}, "text": "01.12.2026–13.12.2026",
+    }}))
+    bot.send_owner_report.assert_awaited_once()
+    bot.handle_owner_finance_question.assert_not_awaited()
+    bot.relay_owner_question_to_sender.assert_not_awaited()
+
+
+@pytest.mark.parametrize("refund", [100, 500])
+def test_assistant_cash_flow_and_net_expense_context(bot, refund):
+    ledger = bot.ledger
+    ledger.add_cash_movement(telegram_user_id=2, kind="transfer", amount=Decimal(1000))
+    receipt = expense(ledger)
+    ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal(refund))
+    summary = ledger.assistant_summary(2, "2000-01-01", "2100-01-01")
+    assert summary["spent"] == 500
+    assert summary["transfer"] - summary["spent"] + summary["refund"] == summary["balance"]
+    context = ledger.finance_question_context(receipt_id=receipt)[0]
+    assert Decimal(context["gross_amount"]) == 500
+    assert Decimal(context["refunded"]) == refund
+    assert Decimal(context["amount"]) == 500 - refund
+
+
+def test_period_balances_use_snapshots_as_replacements(bot):
+    ledger = bot.ledger
+    for date, kind, value in [
+        ("2026-11-30", "transfer", 300),
+        ("2026-12-01", "opening_balance", 1000),
+        ("2026-12-02", "transfer", 200),
+        ("2026-12-03", "opening_balance", 500),
+        ("2026-12-04", "accounting", 100),
+        ("2026-12-05", "opening_balance", 800),
+    ]:
+        ledger.add_cash_movement(
+            telegram_user_id=2, kind=kind, amount=Decimal(value), created_at=date
+        )
+    summary = ledger.assistant_summary(2, "2026-12-01", "2026-12-05")
+    assert summary["opening"] == 1000
+    assert summary["adjustment"] == -700
+    assert summary["closing"] == 600
+    assert summary["balance"] == 800
+
+
+def test_ai_balance_and_gross_totals_ignore_detail_limit(bot):
+    ledger = bot.ledger
+    ledger.add_cash_movement(
+        telegram_user_id=2, kind="opening_balance", amount=Decimal(1200), created_at="2025-01-01"
+    )
+    ledger.add_cash_movement(
+        telegram_user_id=2, kind="opening_balance", amount=Decimal(1000), created_at="2026-01-01"
+    )
+    for refund in [500, 100]:
+        ledger.add_refund(telegram_user_id=2, expense_id=expense(ledger), amount=Decimal(refund))
+    for limit in [0, 1, 500]:
+        context = ledger.finance_question_context(limit=limit)
+        assert context[0]["receipt_amounts_by_sender"] == [{
+            "sender_telegram_id": 2, "sender": "Test", "gross_amount": "1000", "refunded": "600"
+        }]
+        balance = next(r for r in context if r["record_type"] == "assistant_balance")
+        assert balance["current"] == "600"
+
+
+def test_day_before_yesterday_crosses_year_boundary():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2027, 1, 1, 12, tzinfo=ZoneInfo("Europe/Moscow"))
+    start, end, label = TelegramBot.question_period_bounds("Сколько позавчера?", now=now)
+    assert start.isoformat() == "2026-12-30T00:00:00+03:00"
+    assert end.isoformat() == "2026-12-31T00:00:00+03:00"
+    assert label.startswith("позавчера")
+
+
+def test_contract_cost_is_never_an_assistant_card_charge(bot):
+    ledger = bot.ledger
+    receipt = ledger.add_expense(
+        telegram_user_id=2, beneficiary="Автотранспорт", vehicle="Mercedes",
+        payment_method="company_contract", amount=Decimal(2000), status="confirmed",
+    )
+    summary = ledger.assistant_summary(2, "2000-01-01", "2100-01-01")
+    assert summary["spent"] == summary["balance"] == summary["count"] == 0
+    for limit in [0, 1, 500]:
+        context = ledger.finance_question_context(limit=limit)
+        assert context[0]["company_contract_total"] == "2000"
+        assert context[0]["receipt_amounts_by_sender"] == []
+    with pytest.raises(ValueError):
+        ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal(100))
+    assert ledger.update_payment_method(receipt, "personal")
+    ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal(100))
+    assert not ledger.update_payment_method(receipt, "company_contract")
+    assert ledger.assistant_balance(2) == -1900
+
+
+@pytest.mark.parametrize("word, days", [
+    ("вчерашние", 1), ("позавчерашние", 2), ("вчерашний", 1), ("позавчерашнего", 2),
+])
+def test_relative_day_adjectives(word, days):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 12, 15, 12, tzinfo=ZoneInfo("Europe/Moscow"))
+    start, end, _ = TelegramBot.question_period_bounds(f"Покажи {word} траты", now=now)
+    assert start.day == 15 - days and end.day == 16 - days

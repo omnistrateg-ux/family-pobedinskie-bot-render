@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -18,14 +18,35 @@ class LocalReceiptData:
 
 
 def _money_values(text: str) -> list[Decimal]:
+    # Keep the sign and every decimal place until the labelled total is selected.
+    # Dropping invalid totals here would let an item price replace the total.
     values: list[Decimal] = []
-    for raw in re.findall(r"(?<!\d)(\d[\d \u00a0]{0,12}[.,]\d{1,2})(?!\d)", text):
-        normalized = raw.replace(" ", "").replace(",", ".")
-        try:
-            values.append(Decimal(normalized))
-        except InvalidOperation:
-            continue
+    pattern = r"(?<![\d.,])([-−–—]?\s*(?:\d{1,3}(?:[ \u00a0]\d{3})+|\d+)[.,]\d+)"
+    for raw in re.findall(pattern, text):
+        normalized = "".join(raw.split()).replace(",", ".")
+        if normalized[0] in "−–—":
+            normalized = "-" + normalized[1:]
+        values.append(Decimal(normalized))
     return values
+
+
+def _labelled_values(lines: list[str], index: int, label: str) -> list[Decimal]:
+    """Consider whole rubles only after a total label, never in arbitrary OCR text."""
+    line = lines[index]
+    tail = line[line.upper().index(label) + len(label):]
+    for part in [tail, *lines[index + 1:index + 2]]:
+        part = re.sub(r"^\s*[:=]?\s*[–—]\s+", "", part)
+        match = re.fullmatch(
+            r"\s*[:=]?\s*([-−–—]?)\s*(\d{1,3}(?: \d{3})+|\d+)\s*(?:₽|руб\.?|р\.?)?",
+            part, re.IGNORECASE,
+        )
+        if match:
+            value = Decimal(match[2].replace(" ", ""))
+            return [-value if match[1] else value]
+        values = _money_values(part)
+        if values:
+            return values
+    return []
 
 
 def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
@@ -45,8 +66,9 @@ def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
     )
     for index, line in enumerate(cleaned):
         upper = line.upper()
-        if any(label in upper for label in payment_labels):
-            candidates = _money_values(" ".join(cleaned[index : index + 2]))
+        label = next((name for name in payment_labels if name in upper), None)
+        if label:
+            candidates = _labelled_values(cleaned, index, label)
             if candidates:
                 amount = candidates[0]
                 break
@@ -55,21 +77,18 @@ def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
         if amount is not None:
             break
         upper = line.upper()
-        if re.search(r"\b(ИТОГ|ИТОГО|TOTAL)\b", upper):
-            candidates = _money_values(line)
+        match = re.search(r"\b(ИТОГ|ИТОГО|TOTAL)\b", upper)
+        if match:
+            candidates = _labelled_values(cleaned, index, match[0])
             if candidates:
                 amount = candidates[-1]
-                break
-            candidates = _money_values(cleaned[index + 1]) if index + 1 < len(cleaned) else []
-            if candidates:
-                amount = candidates[0]
                 break
 
     if amount is None:
         for index, line in enumerate(cleaned):
             upper = line.upper()
             if "СУММА" in upper and "НДС" not in upper:
-                candidates = _money_values(" ".join(cleaned[index : index + 2]))
+                candidates = _labelled_values(cleaned, index, "СУММА")
                 if candidates:
                     amount = candidates[0]
                     break
@@ -82,6 +101,9 @@ def parse_receipt_lines(lines: list[str]) -> LocalReceiptData:
         plausible = [value for value in all_values if Decimal("0") < value < Decimal("10000000")]
         if plausible:
             amount = max(plausible)
+
+    if amount is not None and (amount <= 0 or amount.as_tuple().exponent < -2):
+        amount = None
 
     merchant: str | None = None
     joined = "\n".join(cleaned)

@@ -12,7 +12,7 @@ from family_finance.money import kopecks
 
 
 def canonical_amount(value: object) -> str:
-    return format(Decimal(kopecks(value)) / 100, ".2f")
+    return format(Decimal(kopecks(value, positive=False)) / 100, ".2f")
 
 
 def source_key(
@@ -50,8 +50,11 @@ def main() -> None:
     for section in ("incomes", "expenses"):
         for record in payload.get(section, []):
             try:
-                kopecks(record["amount"])
-                Ledger.validate_import_date(record["date"])
+                if section == "incomes":
+                    Ledger.movement_kopecks(record["kind"], record["amount"])
+                else:
+                    kopecks(record["amount"])
+                Ledger.normalize_import_date(record["date"])
                 int(record["source_row"])
                 record["kind" if section == "incomes" else "beneficiary"]
             except (KeyError, TypeError, ValueError) as error:
@@ -74,7 +77,7 @@ def main() -> None:
             fingerprint = json.dumps(
                 {
                     "type": record_type,
-                    "date": record["date"],
+                    "date": Ledger.normalize_import_date(record["date"]),
                     "kind": record.get("kind"),
                     "beneficiary": record.get("beneficiary"),
                     "amount": canonical_amount(record["amount"]),

@@ -78,6 +78,20 @@ class PhotoReceiptResult:
     possible_duplicate: bool = False
 
 
+class _KopeckSum:
+    """Accumulate in Python integers and return text to avoid SQLite's int64 limit."""
+
+    def __init__(self) -> None:
+        self.total = 0
+
+    def step(self, value: int | None) -> None:
+        if value is not None:
+            self.total += value
+
+    def finalize(self) -> str:
+        return str(self.total)
+
+
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
@@ -87,6 +101,7 @@ class Ledger:
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path)
         connection.row_factory = sqlite3.Row
+        connection.create_aggregate("kopeck_sum", 1, _KopeckSum)
         return connection
 
     def _initialize(self) -> None:
@@ -216,6 +231,7 @@ class Ledger:
             }
             if "extra_identity" not in import_columns:
                 connection.execute("ALTER TABLE imported_records ADD COLUMN extra_identity TEXT")
+            self._migrate_import_dates(connection)
             expense_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(expenses)").fetchall()
@@ -479,6 +495,17 @@ class Ledger:
                 (key, value),
             )
 
+    def clear_owner_input(self, owner_id: int) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                "DELETE FROM settings WHERE key IN (?, ?, ?)",
+                (
+                    f"owner_custom_target:{owner_id}",
+                    f"pending_owner_question:{owner_id}",
+                    f"pending_owner_sender_question:{owner_id}",
+                ),
+            )
+
     def delete_setting(self, key: str) -> None:
         with self.connect() as connection:
             connection.execute("DELETE FROM settings WHERE key = ?", (key,))
@@ -558,7 +585,7 @@ class Ledger:
 
     def select_finance_operation(
         self, event_key: str, user_id: int, *, kind: str | None = None,
-        refund_id: int | None = None,
+        refund_id: int | None = None, category: str | None = None,
     ) -> bool:
         cash_key = f"pending_cash_kind:{user_id}"
         refund_key = f"pending_refund_expense:{user_id}"
@@ -566,6 +593,13 @@ class Ledger:
             if not self._claim_event(connection, event_key):
                 return False
             connection.execute("DELETE FROM settings WHERE key IN (?, ?)", (cash_key, refund_key))
+            if category is not None:
+                connection.execute("DELETE FROM settings WHERE key = ?", (f"pending_children:{user_id}",))
+                connection.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"pending_beneficiary:{user_id}", category),
+                )
             # Opening the refund picker cancels the previous input until a receipt is chosen.
             if kind is not None or refund_id is not None:
                 connection.execute(
@@ -836,8 +870,30 @@ class Ledger:
             )
         return True
 
+    def _migrate_import_dates(self, connection: sqlite3.Connection) -> None:
+        marker = "import_dates_moscow_v1"
+        if connection.execute("SELECT 1 FROM settings WHERE key = ?", (marker,)).fetchone():
+            return
+        for table, kind in (("expenses", "expense"), ("cash_movements", "cash_movement")):
+            rows = connection.execute(
+                f"SELECT id, created_at FROM {table} WHERE id IN "
+                "(SELECT record_id FROM imported_records WHERE record_type = ?)",
+                (kind,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    normalized = self.normalize_import_date(row["created_at"])
+                except ValueError:
+                    LOGGER.warning("Invalid imported date in %s, row %s", table, row["id"])
+                    continue
+                if normalized != row["created_at"]:
+                    connection.execute(
+                        f"UPDATE {table} SET created_at = ? WHERE id = ?", (normalized, row["id"])
+                    )
+        connection.execute("INSERT INTO settings(key, value) VALUES (?, 'done')", (marker,))
+
     @staticmethod
-    def validate_import_date(value: str) -> None:
+    def normalize_import_date(value: str) -> str:
         # Restrict Python's ISO parser to timestamps SQLite can also read.
         if not isinstance(value, str) or not re.fullmatch(
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
@@ -846,7 +902,16 @@ class Ledger:
             value,
         ):
             raise ValueError("Ожидается дата в формате ISO 8601")
-        datetime.fromisoformat(value)
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.tzinfo is None:
+            return timestamp.replace(tzinfo=ZoneInfo("Europe/Moscow")).isoformat()
+        return value
+
+    @staticmethod
+    def movement_kopecks(kind: str, amount: object) -> int:
+        if kind not in ("opening_balance", "transfer", "accounting", "refund_card"):
+            raise ValueError("Неизвестный вид движения денег")
+        return kopecks(amount, positive=kind != "opening_balance")
 
     def import_expense(
         self,
@@ -863,7 +928,8 @@ class Ledger:
         extra_identity: str | None = None,
         legacy_keys: tuple[str, ...] = (),
     ) -> int | None:
-        self.validate_import_date(created_at)
+        original_date = created_at
+        created_at = self.normalize_import_date(created_at)
         amount_kopecks = kopecks(amount)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -875,12 +941,12 @@ class Ledger:
                 """
                 SELECT 1 FROM imported_records i JOIN expenses r ON r.id = i.record_id
                 WHERE i.source_name = ? AND i.record_type = 'expense'
-                  AND r.telegram_user_id = ? AND r.created_at = ? AND r.beneficiary = ?
+                  AND r.telegram_user_id = ? AND r.created_at IN (?, ?) AND r.beneficiary = ?
                   AND r.amount_kopecks = ? AND r.note IS ? AND i.extra_identity IS ?
                 LIMIT 1 OFFSET ?
                 """,
                 (
-                    source_name, telegram_user_id, created_at, beneficiary,
+                    source_name, telegram_user_id, created_at, original_date, beneficiary,
                     amount_kopecks, note, extra_identity, occurrence,
                 ),
             ).fetchone():
@@ -989,8 +1055,9 @@ class Ledger:
                     END
                 WHERE id = ? AND status != 'rejected' AND rejection_reason IS NULL
                   AND beneficiary = 'Автотранспорт' AND vehicle = 'Mercedes'
+                  AND (? != 'company_contract' OR refunded_kopecks = 0)
                 """,
-                (payment_method, expense_id),
+                (payment_method, expense_id, payment_method),
             )
             return cursor.rowcount == 1
 
@@ -1202,6 +1269,8 @@ class Ledger:
                         "sender_telegram_id": expense.telegram_user_id,
                         "sender": row["sender_name"],
                         "beneficiary": expense.beneficiary,
+                        "gross_amount": str(expense.amount) if expense.amount is not None else None,
+                        "refunded": str(expense.refunded),
                         "amount": str(expense.net_amount) if expense.net_amount is not None else None,
                         "merchant": expense.merchant,
                         "category": expense.category,
@@ -1233,22 +1302,45 @@ class Ledger:
                     f"""
                     SELECT expenses.created_at, expenses.beneficiary, expenses.category,
                            expenses.payment_method, bot_users.display_name AS sender,
+                           expenses.telegram_user_id AS sender_telegram_id,
+                           expenses.amount_kopecks, expenses.refunded_kopecks,
                            expenses.amount_kopecks - expenses.refunded_kopecks AS net
                     FROM expenses LEFT JOIN bot_users
                       ON bot_users.telegram_user_id = expenses.telegram_user_id
-                    WHERE {where} AND expenses.amount_kopecks > expenses.refunded_kopecks
+                    WHERE {where} AND expenses.amount_kopecks IS NOT NULL
                     """,
                     params,
                 )
                 summary = self._expense_summary_record(
-                    {**dict(row), "record_type": "expense", "amount": Decimal(row["net"]) / 100}
+                    {
+                        **dict(row), "record_type": "expense",
+                        "amount": Decimal(row["net"]) / 100,
+                        "gross_amount": Decimal(row["amount_kopecks"]) / 100,
+                        "refunded": Decimal(row["refunded_kopecks"]) / 100,
+                    }
                     for row in totals
                 )
-                if result or summary["personal_expense_count"] or summary["company_contract_count"]:
+                if result or summary["receipt_amounts_by_sender"] or summary["company_contract_count"]:
                     result.insert(0, summary)
             elif receipt_id is None and result:
                 result.insert(0, self._expense_summary_record(result))
             if receipt_id is None:
+                assistants = connection.execute(
+                    "SELECT telegram_user_id, display_name FROM bot_users "
+                    "WHERE role = 'assistant' AND active = 1"
+                )
+                for assistant in assistants:
+                    user_id = assistant["telegram_user_id"]
+                    result.append({
+                        "record_type": "assistant_balance",
+                        "sender": assistant["display_name"],
+                        "sender_telegram_id": user_id,
+                        "current": str(self._balance_at(connection, user_id)),
+                        "opening": str(self._balance_at(
+                            connection, user_id, start_iso, include_opening=True
+                        )) if start_iso else None,
+                        "closing": str(self._balance_at(connection, user_id, end_iso)) if end_iso else None,
+                    })
                 movement_filters = ["cash_movements.status = 'confirmed'"]
                 movement_params: list[object] = []
                 if start_iso is not None:
@@ -1273,7 +1365,7 @@ class Ledger:
                     totals = connection.execute(
                         f"""
                         SELECT cash_movements.telegram_user_id, bot_users.display_name,
-                               kind, SUM(amount_kopecks) AS total, COUNT(*) AS count
+                               kind, kopeck_sum(amount_kopecks) AS total, COUNT(*) AS count
                         FROM cash_movements LEFT JOIN bot_users
                           ON bot_users.telegram_user_id = cash_movements.telegram_user_id
                         WHERE {' AND '.join(movement_filters)}
@@ -1324,6 +1416,7 @@ class Ledger:
             "by_sender": {},
         }
         available_months: dict[str, dict[str, object]] = {}
+        receipt_amounts: dict[object, dict[str, object]] = {}
 
         def add_group(group_name: str, key: object, amount: Decimal) -> None:
             label = str(key or "не указано")
@@ -1337,9 +1430,23 @@ class Ledger:
             if record.get("record_type") != "expense" or record.get("amount") is None:
                 continue
             amount = Decimal(str(record["amount"]))
+            if record.get("payment_method") != "company_contract":
+                sender_id = record.get("sender_telegram_id")
+                bucket = receipt_amounts.setdefault(sender_id, {
+                    "sender_telegram_id": sender_id, "sender": record.get("sender"),
+                    "gross_amount": Decimal(0), "refunded": Decimal(0),
+                })
+                for field in ("gross_amount", "refunded"):
+                    bucket[field] = Decimal(str(bucket[field])) + Decimal(str(record.get(field) or 0))
             if amount <= 0:
                 continue
-            month = str(record.get("created_at") or "")[:7]
+            try:
+                timestamp = datetime.fromisoformat(str(record.get("created_at")))
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.astimezone(ZoneInfo("Europe/Moscow"))
+                month = timestamp.strftime("%Y-%m")
+            except ValueError:
+                month = ""
             if month:
                 month_bucket = available_months.setdefault(
                     month, {"month": month, "total": Decimal("0"), "count": 0}
@@ -1371,6 +1478,10 @@ class Ledger:
             "by_beneficiary": serialize(groups["by_beneficiary"]),
             "by_category": serialize(groups["by_category"]),
             "by_sender": serialize(groups["by_sender"]),
+            "receipt_amounts_by_sender": [
+                {**entry, "gross_amount": str(entry["gross_amount"]), "refunded": str(entry["refunded"])}
+                for entry in receipt_amounts.values()
+            ],
             "available_months": [
                 {**item, "total": str(item["total"])}
                 for item in sorted(available_months.values(), key=lambda value: str(value["month"]))
@@ -1389,7 +1500,7 @@ class Ledger:
             rows = connection.execute(
                 """
                 SELECT beneficiary,
-                       COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
+                       COALESCE(kopeck_sum(amount_kopecks - refunded_kopecks), 0) AS total,
                        COUNT(DISTINCT receipt_group) AS count
                 FROM expenses
                 WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)
@@ -1464,7 +1575,7 @@ class Ledger:
         with self.connect() as connection:
             summary = connection.execute(
                 f"""
-                SELECT COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
+                SELECT COALESCE(kopeck_sum(amount_kopecks - refunded_kopecks), 0) AS total,
                        COUNT(DISTINCT receipt_group) AS count
                 FROM expenses WHERE {where}
                 """,
@@ -1533,7 +1644,7 @@ class Ledger:
                     or datetime.now().astimezone().isoformat(timespec="seconds"),
                     telegram_user_id,
                     kind,
-                    kopecks(amount),
+                    self.movement_kopecks(kind, amount),
                     reference_expense_id,
                     note,
                 ),
@@ -1555,8 +1666,9 @@ class Ledger:
         extra_identity: str | None = None,
         legacy_keys: tuple[str, ...] = (),
     ) -> int | None:
-        self.validate_import_date(created_at)
-        amount_kopecks = kopecks(amount)
+        original_date = created_at
+        created_at = self.normalize_import_date(created_at)
+        amount_kopecks = self.movement_kopecks(kind, amount)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._import_key_exists(connection, source_key, legacy_keys, extra_identity):
@@ -1567,12 +1679,12 @@ class Ledger:
                 """
                 SELECT 1 FROM imported_records i JOIN cash_movements r ON r.id = i.record_id
                 WHERE i.source_name = ? AND i.record_type = 'cash_movement'
-                  AND r.telegram_user_id = ? AND r.created_at = ? AND r.kind = ?
+                  AND r.telegram_user_id = ? AND r.created_at IN (?, ?) AND r.kind = ?
                   AND r.amount_kopecks = ? AND r.note IS ? AND i.extra_identity IS ?
                 LIMIT 1 OFFSET ?
                 """,
                 (
-                    source_name, telegram_user_id, created_at, kind,
+                    source_name, telegram_user_id, created_at, original_date, kind,
                     amount_kopecks, note, extra_identity, occurrence,
                 ),
             ).fetchone():
@@ -1629,6 +1741,7 @@ class Ledger:
                 """
                 SELECT amount_kopecks, refunded_kopecks FROM expenses
                 WHERE id = ? AND telegram_user_id = ? AND status = 'confirmed'
+                  AND COALESCE(payment_method, 'personal') != 'company_contract'
                 """,
                 (expense_id, telegram_user_id),
             ).fetchone()
@@ -1669,80 +1782,88 @@ class Ledger:
 
     def assistant_balance(self, telegram_user_id: int) -> Decimal:
         with self.connect() as connection:
-            opening = connection.execute(
-                """
-                SELECT created_at, amount_kopecks
-                FROM cash_movements
-                WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND kind = 'opening_balance'
-                ORDER BY datetime(created_at) DESC, id DESC
-                LIMIT 1
-                """,
-                (telegram_user_id,),
-            ).fetchone()
-            opening_at = str(opening["created_at"]) if opening else None
-            opening_amount = int(opening["amount_kopecks"] or 0) if opening else 0
-            incoming = connection.execute(
-                """
-                SELECT COALESCE(SUM(amount_kopecks), 0) AS total
-                FROM cash_movements
-                WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND kind IN ('transfer', 'accounting', 'refund_card')
+            connection.execute("BEGIN")
+            return self._balance_at(connection, telegram_user_id)
+
+    @staticmethod
+    def _balance_at(
+        connection: sqlite3.Connection, user_id: int, boundary: str | None = None,
+        *, include_opening: bool = False,
+    ) -> Decimal:
+        # A snapshot replaces prior history. At the start of a period it applies
+        # before transactions at the same instant, at the end it belongs to the next period.
+        comparison = "<=" if include_opening else "<"
+        snapshot = connection.execute(
+            f"""
+            SELECT created_at, amount_kopecks FROM cash_movements
+            WHERE telegram_user_id = ? AND status = 'confirmed' AND kind = 'opening_balance'
+              AND (? IS NULL OR datetime(created_at) {comparison} datetime(?))
+            ORDER BY datetime(created_at) DESC, id DESC LIMIT 1
+            """,
+            (user_id, boundary, boundary),
+        ).fetchone()
+        since = snapshot["created_at"] if snapshot else None
+        total = int(snapshot["amount_kopecks"]) if snapshot else 0
+        for table, sign, condition in (
+            ("cash_movements", 1, "kind IN ('transfer', 'accounting', 'refund_card')"),
+            ("expenses", -1, "amount_kopecks IS NOT NULL AND COALESCE(payment_method, 'personal') != 'company_contract'"),
+        ):
+            row = connection.execute(
+                f"""
+                SELECT kopeck_sum(amount_kopecks) AS total FROM {table}
+                WHERE telegram_user_id = ? AND status = 'confirmed' AND {condition}
                   AND (? IS NULL OR datetime(created_at) >= datetime(?))
+                  AND (? IS NULL OR datetime(created_at) < datetime(?))
                 """,
-                (telegram_user_id, opening_at, opening_at),
+                (user_id, since, since, boundary, boundary),
             ).fetchone()
-            expenses = connection.execute(
-                """
-                SELECT COALESCE(SUM(amount_kopecks), 0) AS total
-                FROM expenses
-                WHERE telegram_user_id = ? AND status = 'confirmed'
-                  AND amount_kopecks IS NOT NULL
-                  AND (? IS NULL OR datetime(created_at) >= datetime(?))
-                """,
-                (telegram_user_id, opening_at, opening_at),
-            ).fetchone()
-        return (
-            Decimal(opening_amount)
-            + Decimal(int(incoming["total"] or 0))
-            - Decimal(int(expenses["total"] or 0))
-        ) / 100
+            total += sign * int(row["total"] or 0)
+        return Decimal(total) / 100
 
     def assistant_summary(
         self, telegram_user_id: int, start_iso: str, end_iso: str
     ) -> dict[str, Decimal | int]:
         with self.connect() as connection:
+            connection.execute("BEGIN")
+            opening = self._balance_at(connection, telegram_user_id, start_iso, include_opening=True)
+            closing = self._balance_at(connection, telegram_user_id, end_iso)
+            current = self._balance_at(connection, telegram_user_id)
             movements = connection.execute(
                 """
-                SELECT kind, COALESCE(SUM(amount_kopecks), 0) AS total
+                SELECT kind, COALESCE(kopeck_sum(amount_kopecks), 0) AS total
                 FROM cash_movements
                 WHERE telegram_user_id = ? AND status = 'confirmed'
                   AND datetime(created_at) >= datetime(?)
                   AND datetime(created_at) < datetime(?)
+                AND kind IN ('transfer', 'accounting', 'refund_card')
                 GROUP BY kind
                 """,
                 (telegram_user_id, start_iso, end_iso),
             ).fetchall()
             expenses = connection.execute(
                 """
-                SELECT COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
+                SELECT COALESCE(kopeck_sum(amount_kopecks), 0) AS total,
                        COUNT(*) AS count
                 FROM expenses
                 WHERE telegram_user_id = ? AND status = 'confirmed'
                   AND datetime(created_at) >= datetime(?)
                   AND datetime(created_at) < datetime(?)
-                  AND amount_kopecks - refunded_kopecks > 0
+                  AND amount_kopecks > 0
+                  AND COALESCE(payment_method, 'personal') != 'company_contract'
                 """,
                 (telegram_user_id, start_iso, end_iso),
             ).fetchone()
         by_kind = {str(row["kind"]): Decimal(int(row["total"])) / 100 for row in movements}
+        spent = Decimal(int(expenses["total"] or 0)) / 100
         return {
-            "opening": by_kind.get("opening_balance", Decimal("0")),
+            "opening": opening,
+            "closing": closing,
+            "adjustment": closing - opening - sum(by_kind.values()) + spent,
             "transfer": by_kind.get("transfer", Decimal("0")),
             "accounting": by_kind.get("accounting", Decimal("0")),
             "refund": by_kind.get("refund_card", Decimal("0")),
-            "spent": Decimal(int(expenses["total"] or 0)) / 100,
+            "spent": spent,
             "count": int(expenses["count"] or 0),
-            "balance": self.assistant_balance(telegram_user_id),
+            "balance": current,
         }
 
