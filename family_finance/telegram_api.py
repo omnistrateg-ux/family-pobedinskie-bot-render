@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from .advances import HELP as ADVANCE_HELP, parse_advance
 from .config import Settings
 from .database import Expense, Ledger
 from .money import kopecks
@@ -653,6 +654,7 @@ class TelegramBot:
             f"Взяла из бухгалтерии: {money(summary['accounting'])}\n"
             f"Возвраты на карту: {money(summary['refund'])}\n"
             f"Списано по чекам до возвратов: {money(summary['spent'])}\n"
+            f"В том числе {money(summary['advances'])} авансами\n"
             f"Чеков: {summary['count']}\n"
             f"Корректировка по остаткам: {money(summary['adjustment'])}\n"
             f"Остаток на конец периода: {money(summary['closing'])}\n\n"
@@ -1494,7 +1496,7 @@ class TelegramBot:
                 await self.send_message(
                     chat_id,
                     "Выберите назначение и отправьте чек. Отдельными кнопками "
-                    "фиксируются переводы, деньги из бухгалтерии и возвраты на карту.",
+                    "фиксируются переводы, деньги из бухгалтерии и возвраты на карту.\n" + ADVANCE_HELP,
                     self.assistant_keyboard(),
                 )
                 return
@@ -1658,6 +1660,15 @@ class TelegramBot:
             await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
             return
 
+        driver = self.ledger.get_user(user_id)
+        caption = str(message.get("caption", "")).strip()
+        advance = None
+        if driver and driver.role == "assistant" and re.match(r"(?i)аванс\b", caption):
+            advance = parse_advance(caption)
+            if not advance:
+                await self.send_message(chat_id, "Проверьте даты и описание. " + ADVANCE_HELP)
+                return
+
         self.settings.receipts_dir.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
             dir=self.settings.receipts_dir,
@@ -1672,9 +1683,7 @@ class TelegramBot:
             local_path.write_bytes(download.content)
             receipt, recognition_note = await self._recognize_photo_receipt(local_path)
             amount = receipt.amount
-            driver = self.ledger.get_user(user_id)
-            caption = str(message.get("caption", ""))
-            note = caption.strip() or None
+            note = advance.note if advance else caption or None
             caption_children = self.extract_children(caption)
             pending_keys = [
                 f"pending_{field}:{user_id}"
@@ -1771,6 +1780,8 @@ class TelegramBot:
             await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
             return
         warning = POSSIBLE_DUPLICATE_TEXT if result.possible_duplicate else ""
+        if advance and accepted:
+            warning += f"\nАванс за {advance.period}."
         allocation_text = f"Отмечен: {beneficiary_label}"
         if vehicle:
             allocation_text += f" · {vehicle}"
@@ -2541,7 +2552,7 @@ class TelegramBot:
             await self.send_message(
                 chat_id,
                 f"Выбран раздел «{category_label}». Теперь отправьте фото чека "
-                "и добавьте короткое описание в подписи.",
+                "и добавьте короткое описание в подписи.\n" + ADVANCE_HELP,
                 self.assistant_keyboard(),
             )
         elif message.get("photo"):

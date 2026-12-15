@@ -13,6 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .advances import parse_advance
 from .money import kopecks
 
 
@@ -1842,8 +1843,7 @@ class Ledger:
             ).fetchall()
             expenses = connection.execute(
                 """
-                SELECT COALESCE(kopeck_sum(amount_kopecks), 0) AS total,
-                       COUNT(*) AS count
+                SELECT amount_kopecks, note
                 FROM expenses
                 WHERE telegram_user_id = ? AND status = 'confirmed'
                   AND datetime(created_at) >= datetime(?)
@@ -1852,9 +1852,15 @@ class Ledger:
                   AND COALESCE(payment_method, 'personal') != 'company_contract'
                 """,
                 (telegram_user_id, start_iso, end_iso),
-            ).fetchone()
+            )
+            gross = advances = count = 0
+            for row in expenses:
+                gross += row["amount_kopecks"]
+                count += 1
+                if parse_advance(row["note"]):
+                    advances += row["amount_kopecks"]
         by_kind = {str(row["kind"]): Decimal(int(row["total"])) / 100 for row in movements}
-        spent = Decimal(int(expenses["total"] or 0)) / 100
+        spent = Decimal(gross) / 100
         return {
             "opening": opening,
             "closing": closing,
@@ -1863,7 +1869,8 @@ class Ledger:
             "accounting": by_kind.get("accounting", Decimal("0")),
             "refund": by_kind.get("refund_card", Decimal("0")),
             "spent": spent,
-            "count": int(expenses["count"] or 0),
+            "count": count,
+            "advances": Decimal(advances) / 100,
             "balance": current,
         }
 

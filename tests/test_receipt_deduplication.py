@@ -620,3 +620,53 @@ def test_movement_summary_across_detail_limit(tmp_path):
         (r["sender_telegram_id"], r["kind"]): r["total"]
         for r in context if r["record_type"] == "cash_movement_summary"
     } == {(11, "transfer"): "50100", (22, "transfer"): "100", (11, "refund_card"): "100"}
+
+
+def test_advance_photo_counts_once_and_preserves_service_period(photo_bot):
+    bot = photo_bot({"first": b"advance"})
+    ledger = bot.ledger
+    ledger.upsert_user(telegram_user_id=11, role="assistant", display_name="Test", beneficiary=None)
+    ledger.set_setting("pending_beneficiary:11", "Сиделка")
+    msg = photo_message(11, 1, "first", "id", caption="аванс 5.12.2026 - 6.12.2026 сиделка")
+    asyncio.run(bot.handle_photo(msg))
+    assert "05.12.2026–06.12.2026" in bot.send_message.await_args.args[1]
+    assert "05.12.2026–06.12.2026" in bot.send_photo.await_args.args[2]
+    bot.ledger = Ledger(ledger.path)
+    asyncio.run(bot.handle_photo(dict(msg, message_id=2)))
+    assert bot.send_message.await_args.args == (11, DUPLICATE)
+    assert ledger.get_expense(1).note == "Аванс 05.12.2026–06.12.2026 сиделка"
+    assert ledger.assistant_balance(11) == -AMOUNT
+    summary = ledger.assistant_summary(11, **PERIOD)
+    assert summary["spent"] == summary["advances"] == AMOUNT
+    assert summary["count"] == 1
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+
+
+@pytest.mark.parametrize("caption", [
+    "Аванс", "Аванс 31.02.2026 уход", "Аванс 10.01.2026–09.01.2026 уход",
+    "Аванс 10.01.2026 - уход", "Аванс 10.01.2026–12.01.2026",
+])
+def test_bad_advance_keeps_category_and_allows_correction(photo_bot, caption):
+    bot = photo_bot({"first": b"advance"})
+    ledger = bot.ledger
+    ledger.upsert_user(telegram_user_id=11, role="assistant", display_name="Test", beneficiary=None)
+    ledger.set_setting("pending_beneficiary:11", "Офис")
+    msg = photo_message(11, 1, "first", "id", caption=caption)
+    asyncio.run(bot.handle_photo(msg))
+    assert ledger.get_setting("pending_beneficiary:11") == "Офис"
+    assert row_counts(ledger) == (0, 0, 0)
+    bot._recognize_photo_receipt.assert_not_awaited()
+    asyncio.run(bot.handle_photo(dict(msg, message_id=2, caption="Аванс 10.01.2026 уборка")))
+    assert ledger.get_expense(1).beneficiary == "Офис"
+    assert ledger.assistant_balance(11) == -AMOUNT
+
+
+def test_rejected_advance_does_not_confirm_a_payment(photo_bot):
+    bot = photo_bot({"first": b"advance"})
+    bot.ledger.upsert_user(telegram_user_id=11, role="assistant", display_name="Test", beneficiary=None)
+    msg = photo_message(11, 1, "first", "id", caption="Аванс 05.12.2026 уборка")
+    asyncio.run(bot.handle_photo(msg))
+    assert bot.ledger.get_expense(1).status == "rejected"
+    assert "Аванс за" not in bot.send_message.await_args.args[1]
+    assert "Аванс за" not in bot.send_photo.await_args.args[2]
+    assert bot.ledger.assistant_summary(11, **PERIOD)["advances"] == 0

@@ -682,3 +682,28 @@ def test_relative_day_adjectives(word, days):
     now = datetime(2026, 12, 15, 12, tzinfo=ZoneInfo("Europe/Moscow"))
     start, end, _ = TelegramBot.question_period_bounds(f"Покажи {word} траты", now=now)
     assert start.day == 15 - days and end.day == 16 - days
+
+
+def test_advance_is_gross_subset_on_payment_day_only(bot):
+    ledger = bot.ledger
+    def add(note, uid=2, status="confirmed", payment=None):
+        return ledger.add_expense(
+            telegram_user_id=uid, beneficiary="Офис", amount=Decimal("100"),
+            status=status, note=note, payment_method=payment,
+            created_at="2026-12-31T12:00:00+03:00",
+        )
+
+    note = "Аванс 01.01.2027–02.01.2027 уборка"
+    receipt = add(note)
+    add(note, uid=9)
+    add(note, status="rejected")
+    add(note, payment="company_contract")
+    add("Возврат аванса за другой день")
+    ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal("20"))
+    period = ("2026-12-31", "2027-01-01")
+    report = ledger.assistant_summary(2, *period)
+    assert report["advances"] == 100
+    assert report["spent"] == 200
+    assert ledger.assistant_balance(2) == -180
+    covered = ledger.assistant_summary(2, "2027-01-01", "2027-01-03")
+    assert covered["spent"] == covered["advances"] == 0
