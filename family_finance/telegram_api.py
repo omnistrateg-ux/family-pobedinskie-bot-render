@@ -34,6 +34,7 @@ ASSISTANT_CATEGORIES = (
 )
 MENU_REFRESH_VERSION = "2026-12-13-owner-inline-menu-v2"
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+DUPLICATE_OPERATION_TEXT = "Эта операция уже обработана."
 DUPLICATE_RECEIPT_TEXT = "Этот чек уже зарегистрирован."
 POSSIBLE_DUPLICATE_TEXT = (
     "\n⚠️ Возможный дубль. За последние 24 часа уже была запись "
@@ -676,13 +677,17 @@ class TelegramBot:
         return amount if amount > 0 else None
 
     async def record_assistant_movement(
-        self, chat_id: int, user_id: int, kind: str, amount: Decimal
+        self, chat_id: int, user_id: int, kind: str, amount: Decimal, event_key: str
     ) -> None:
         movement_id = self.ledger.add_cash_movement(
             telegram_user_id=user_id,
             kind=kind,
             amount=amount,
+            event_key=event_key,
         )
+        if movement_id is None:
+            await self.send_message(chat_id, DUPLICATE_OPERATION_TEXT)
+            return
         label = "Получила перевод" if kind == "transfer" else "Взяла из бухгалтерии"
         balance = self.ledger.assistant_balance(user_id)
         await self.send_message(
@@ -702,14 +707,18 @@ class TelegramBot:
             )
 
     async def record_assistant_refund(
-        self, chat_id: int, user_id: int, expense_id: int, amount: Decimal
+        self, chat_id: int, user_id: int, expense_id: int, amount: Decimal, event_key: str
     ) -> None:
         expense = self.ledger.get_expense(expense_id)
         movement_id = self.ledger.add_refund(
             telegram_user_id=user_id,
             expense_id=expense_id,
             amount=amount,
+            event_key=event_key,
         )
+        if movement_id is None:
+            await self.send_message(chat_id, DUPLICATE_OPERATION_TEXT)
+            return
         updated = self.ledger.get_expense(expense_id)
         balance = self.ledger.assistant_balance(user_id)
         remaining = updated.net_amount if updated else Decimal("0")
@@ -1556,7 +1565,11 @@ class TelegramBot:
             merchant=merchant,
             category=category,
             status="confirmed",
+            event_key=f"message:{chat_id}:{message['message_id']}",
         )
+        if expense_id is None:
+            await self.send_message(chat_id, DUPLICATE_OPERATION_TEXT)
+            return
         await self.send_message(
             chat_id, f"Расход №{expense_id} записан: {amount:.2f} ₽ · {beneficiary}."
         )
@@ -2145,7 +2158,11 @@ class TelegramBot:
                     show_alert=True,
                 )
                 return
-            self.ledger.set_setting(f"pending_refund_expense:{user_id}", str(expense_id))
+            if not self.ledger.select_finance_operation(
+                f"callback:{callback['id']}", f"pending_refund_expense:{user_id}", str(expense_id)
+            ):
+                await self.api("answerCallbackQuery", callback_query_id=callback["id"])
+                return
             await self.api(
                 "answerCallbackQuery",
                 callback_query_id=callback["id"],
@@ -2280,6 +2297,10 @@ class TelegramBot:
             return
         chat_id = int(message["chat"]["id"])
         user = self.ledger.get_user(user_id)
+        event_key = f"message:{chat_id}:{message['message_id']}"
+        if text and self.ledger.finance_event_seen(event_key):
+            await self.send_message(chat_id, DUPLICATE_OPERATION_TEXT)
+            return
         if self.is_owner(user_id) and self.should_remember_owner_text(text):
             self.ledger.add_owner_message(
                 telegram_user_id=user_id,
@@ -2336,8 +2357,12 @@ class TelegramBot:
                 if amount is None:
                     await self.send_message(chat_id, "Введите сумму цифрами, например: 50000")
                 else:
-                    self.ledger.delete_setting(f"pending_cash_kind:{user_id}")
-                    await self.record_assistant_movement(chat_id, user_id, pending_kind, amount)
+                    try:
+                        await self.record_assistant_movement(
+                            chat_id, user_id, pending_kind, amount, event_key
+                        )
+                    except ValueError as error:
+                        await self.send_message(chat_id, f"Не удалось записать операцию: {error}")
                 return
             if pending_refund:
                 amount = self.parse_amount(text)
@@ -2346,12 +2371,10 @@ class TelegramBot:
                 else:
                     try:
                         await self.record_assistant_refund(
-                            chat_id, user_id, int(pending_refund), amount
+                            chat_id, user_id, int(pending_refund), amount, event_key
                         )
                     except ValueError as error:
                         await self.send_message(chat_id, f"Не удалось записать возврат: {error}")
-                    else:
-                        self.ledger.delete_setting(f"pending_refund_expense:{user_id}")
                 return
         custom_target = (
             self.ledger.get_setting(f"owner_custom_target:{user_id}")
@@ -2410,11 +2433,17 @@ class TelegramBot:
                 await self.send_message(chat_id, "Доступно только владельцу.")
         elif text.strip() == "💳 Получила перевод":
             if user and user.role == "assistant":
-                self.ledger.set_setting(f"pending_cash_kind:{user_id}", "transfer")
+                if not self.ledger.select_finance_operation(
+                    event_key, f"pending_cash_kind:{user_id}", "transfer"
+                ):
+                    return
                 await self.send_message(chat_id, "Введите сумму полученного перевода.")
         elif text.strip() == "🏢 Взяла из бухгалтерии":
             if user and user.role == "assistant":
-                self.ledger.set_setting(f"pending_cash_kind:{user_id}", "accounting")
+                if not self.ledger.select_finance_operation(
+                    event_key, f"pending_cash_kind:{user_id}", "accounting"
+                ):
+                    return
                 await self.send_message(chat_id, "Введите сумму, полученную из бухгалтерии.")
         elif text.strip() == "↩️ Возврат на карту":
             if user and user.role == "assistant":

@@ -10,6 +10,13 @@ from family_finance.config import load_settings
 from family_finance.database import Ledger
 
 
+def canonical_amount(value: object) -> str:
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount != amount.quantize(Decimal("0.01")):
+        raise ValueError("Expected a finite amount in whole kopecks")
+    return format(amount, ".2f")
+
+
 def source_key(
     source_name: str,
     assistant_id: int,
@@ -25,8 +32,8 @@ def source_key(
             "date": record["date"],
             "kind": record.get("kind"),
             "beneficiary": record.get("beneficiary"),
-            "amount": str(record["amount"]),
-            "note": record.get("note"),
+            "amount": canonical_amount(record["amount"]),
+            "note": str(record.get("note") or "") or None,
             "occurrence": occurrence,
         },
         ensure_ascii=False,
@@ -60,8 +67,8 @@ def main() -> None:
                     "date": record["date"],
                     "kind": record.get("kind"),
                     "beneficiary": record.get("beneficiary"),
-                    "amount": str(record["amount"]),
-                    "note": record.get("note"),
+                    "amount": canonical_amount(record["amount"]),
+                    "note": str(record.get("note") or "") or None,
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -78,6 +85,7 @@ def main() -> None:
             if record_type == "cash_movement":
                 record_id = ledger.import_cash_movement(
                     source_key=key,
+                    occurrence=occurrence,
                     source_name=source_name,
                     source_row=int(record["source_row"]),
                     created_at=str(record["date"]),
@@ -90,6 +98,7 @@ def main() -> None:
             else:
                 record_id = ledger.import_expense(
                     source_key=key,
+                    occurrence=occurrence,
                     source_name=source_name,
                     source_row=int(record["source_row"]),
                     created_at=str(record["date"]),
