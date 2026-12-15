@@ -474,3 +474,149 @@ def test_photo_deduplication_preserves_assistant_and_vehicle_accounting(photo_bo
     assert [(expense.beneficiary, expense.vehicle) for expense in company] == [
         ("Автотранспорт", "Mercedes")
     ]
+
+
+def test_corrected_caption_after_rejection_and_restart(photo_bot):
+    bot = photo_bot({"first": b"same", "second": b"same"})
+    ledger = bot.ledger
+    ledger.upsert_user(telegram_user_id=11, role="assistant", display_name="Test", beneficiary=None)
+    ledger.set_setting("pending_beneficiary:11", "Офис")
+    first = photo_message(11, 1, "first", "id", caption="")
+    asyncio.run(bot.handle_photo(first))
+    assert ledger.get_expense(1).status == "rejected"
+    assert ledger.get_setting("pending_beneficiary:11") == "Офис"
+    original = Path(ledger.get_expense(1).receipt_path)
+    bot.ledger = Ledger(ledger.path)
+    asyncio.run(bot.handle_photo(first))
+    assert bot.send_message.await_args.args == (11, DUPLICATE)
+    asyncio.run(bot.handle_photo(photo_message(11, 2, "second", "id", caption="Обед")))
+    assert "Возможный дубль" not in bot.send_message.await_args.args[1]
+    assert ledger.get_expense(2).beneficiary == "Офис"
+    assert ledger.get_setting("pending_beneficiary:11") is None
+    asyncio.run(bot.handle_photo(photo_message(22, 3, "second", "new-id")))
+    assert bot.send_message.await_args.args == (22, DUPLICATE)
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+    assert ledger.assistant_balance(11) == -AMOUNT
+    assert original.read_bytes() == b"same"
+
+
+@pytest.mark.parametrize("old_status", ["rejected", "pending"])
+def test_rejected_legacy_keys_preserve_message_only(tmp_path, old_status):
+    ledger = Ledger(tmp_path / "test.db")
+    register(ledger)
+    with ledger.connect() as conn:
+        conn.execute(
+            "UPDATE expenses SET status=?, rejection_reason='нет подписи'", (old_status,)
+        )
+        conn.execute("DROP TABLE rejected_photo_messages")
+    for _ in range(2):
+        ledger = Ledger(ledger.path)
+        assert register(ledger).expense_id is None
+    assert register(ledger, message_id=53).expense_id == 2
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+
+
+def test_explicit_rejection_cannot_be_confirmed_via_old_buttons(tmp_path):
+    ledger = Ledger(tmp_path / "test.db")
+    receipt = ledger.add_expense(
+        telegram_user_id=11, beneficiary="Не распределено", amount=AMOUNT,
+        status="rejected", rejection_reason="нет подписи",
+    )
+    assert ledger.recover_unallocated_receipts() == []
+    assert not ledger.update_beneficiary(receipt, "Вика")
+    assert not ledger.update_vehicle(receipt, "Tank")
+    assert not ledger.update_payment_method(receipt, "personal")
+    assert ledger.get_expense(receipt).status == "rejected"
+    assert ledger.report(**PERIOD)[1:] == (0, 0)
+
+
+def test_contract_reassignment_and_stale_buttons(tmp_path):
+    ledger = Ledger(tmp_path / "test.db")
+    receipt = register(
+        ledger, beneficiary="Автотранспорт", vehicle="Mercedes", payment_method="company_contract"
+    ).expense_id
+    assert ledger.company_contract_report(**PERIOD)[1] == AMOUNT
+    assert ledger.update_vehicle(receipt, "Tank")
+    assert not ledger.update_payment_method(receipt, "company_contract")
+    assert ledger.get_expense(receipt).payment_method == "personal"
+    assert ledger.company_contract_report(**PERIOD)[1] == 0
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+    assert ledger.update_vehicle(receipt, "Mercedes")
+    assert ledger.get_expense(receipt).status == "pending"
+    assert ledger.update_payment_method(receipt, "company_contract")
+    assert ledger.update_beneficiary(receipt, "Вика")
+    assert not ledger.update_vehicle(receipt, "Tank")
+    assert ledger.get_expense(receipt).vehicle is None
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+
+
+def test_summary_covers_full_period_beyond_detail_limit(tmp_path):
+    ledger = Ledger(tmp_path / "test.db")
+    with ledger.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO expenses(created_at, telegram_user_id, beneficiary, amount_kopecks,
+                                 status, receipt_group)
+            VALUES ('2026-01-01', 11, 'Вика', 10000, 'confirmed', ?)
+            """,
+            [(str(i),) for i in range(501)],
+        )
+    ledger.add_expense(
+        telegram_user_id=11, beneficiary="Автотранспорт", vehicle="Mercedes",
+        payment_method="company_contract", amount=AMOUNT, status="confirmed",
+        created_at="2026-01-02",
+    )
+    ledger.add_expense(
+        telegram_user_id=11, beneficiary="Егор", amount=AMOUNT, status="confirmed",
+        created_at="2025-01-01",
+    )
+    period = dict(start_iso="2026-01-01", end_iso="2026-02-01")
+    for limit in (0, 1, 500, 600):
+        context = ledger.finance_question_context(**period, limit=limit)
+        assert len(context) == 1 + min(limit, 502)
+        assert context[0]["personal_expense_total"] == "50100"
+        assert context[0]["personal_expense_count"] == 501
+        assert context[0]["company_contract_total"] == str(AMOUNT.normalize())
+        assert context[0]["by_beneficiary"] == [{"name": "Вика", "total": "50100", "count": 501}]
+
+
+def test_vehicle_selection_before_photo_resets_payment(photo_bot):
+    bot = photo_bot({"first": b"vehicle"})
+    download_api = bot.api
+    bot.api = AsyncMock()
+
+    def choose(data):
+        asyncio.run(bot.handle_callback({
+            "from": {"id": 1}, "message": {"chat": {"id": 1}}, "id": data, "data": data,
+        }))
+
+    choose("vehicle:Mercedes")
+    choose("payment:company_contract")
+    choose("vehicle:Tank")
+    choose("payment:company_contract")
+    assert bot.ledger.get_setting("pending_vehicle:1") == "Tank"
+    choose("vehicle:Mercedes")
+    bot.api = download_api
+    asyncio.run(bot.handle_photo(photo_message(1, 1, "first", "id", caption="")))
+    receipt = bot.ledger.get_expense(1)
+    assert receipt.vehicle == "Mercedes"
+    assert receipt.status == "pending"
+    assert receipt.payment_method is None
+
+
+def test_movement_summary_across_detail_limit(tmp_path):
+    ledger = Ledger(tmp_path / "test.db")
+    with ledger.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO cash_movements(created_at, telegram_user_id, kind, amount_kopecks)
+            VALUES ('2026-01-01', ?, ?, 10000)
+            """,
+            [(11, "transfer")] * 501 + [(22, "transfer"), (11, "refund_card")],
+        )
+    context = ledger.finance_question_context(**PERIOD)
+    assert len([r for r in context if r["record_type"] == "cash_movement"]) == 500
+    assert {
+        (r["sender_telegram_id"], r["kind"]): r["total"]
+        for r in context if r["record_type"] == "cash_movement_summary"
+    } == {(11, "transfer"): "50100", (22, "transfer"): "100", (11, "refund_card"): "100"}

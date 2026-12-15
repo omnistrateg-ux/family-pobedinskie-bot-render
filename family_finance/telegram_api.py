@@ -1697,7 +1697,7 @@ class TelegramBot:
             payment_method = None
             if beneficiary_label == "Автотранспорт" and vehicle:
                 payment_method = (
-                    caption_payment or pending_payment
+                    caption_payment or (pending_payment if pending_vehicle == "Mercedes" else None)
                     if vehicle == "Mercedes"
                     else "personal"
                 )
@@ -1766,19 +1766,20 @@ class TelegramBot:
             if status == "pending"
             else "❌ Не принято"
         )
-        reason_text = (
-            ""
-            if accepted
-            else "\nПричина: " + "; ".join(rejection_reasons) + "."
-        )
+        reason_text = ""
+        if rejection_reasons:
+            reason_text = (
+                "\nПричина: " + "; ".join(rejection_reasons) + "."
+                "\nИсправьте причину отказа и отправьте фото новым сообщением."
+            )
         if self.is_owner(user_id):
             keyboard = (
                 self.beneficiary_keyboard(expense_id)
-                if beneficiaries == ["Не распределено"]
+                if status == "pending" and needs_beneficiary
                 else self.vehicle_keyboard(expense_id)
-                if needs_vehicle
+                if status == "pending" and needs_vehicle
                 else self.payment_method_keyboard(expense_id)
-                if needs_payment
+                if status == "pending" and needs_payment
                 else self.owner_home_keyboard()
             )
             await self.send_message(
@@ -1798,9 +1799,9 @@ class TelegramBot:
                 chat_id,
                 driver_text + warning,
                 self.vehicle_keyboard(expense_id)
-                if needs_vehicle
+                if status == "pending" and needs_vehicle
                 else self.payment_method_keyboard(expense_id)
-                if needs_payment
+                if status == "pending" and needs_payment
                 else self.beneficiary_keyboard(expense_id)
                 if status == "pending"
                 else None,
@@ -1940,6 +1941,7 @@ class TelegramBot:
                 return
             self.ledger.delete_setting(f"pending_children:{user_id}")
             self.ledger.set_setting(f"pending_beneficiary:{user_id}", "Автотранспорт")
+            self.ledger.delete_setting(f"pending_payment_method:{user_id}")
             self.ledger.set_setting(f"pending_vehicle:{user_id}", vehicle)
             await self.api(
                 "answerCallbackQuery",
@@ -1953,7 +1955,6 @@ class TelegramBot:
                     self.payment_method_keyboard(),
                 )
                 return
-            self.ledger.set_setting(f"pending_payment_method:{user_id}", "personal")
             await self.send_message(
                 int(callback["message"]["chat"]["id"]),
                 f"Автотранспорт · {vehicle}. Теперь отправьте фото чека.",
@@ -1972,8 +1973,13 @@ class TelegramBot:
             payment_method = data.removeprefix("payment:")
             if payment_method not in {"personal", "company_contract"}:
                 return
+            if self.ledger.get_setting(f"pending_vehicle:{user_id}") != "Mercedes":
+                await self.api(
+                    "answerCallbackQuery", callback_query_id=callback["id"],
+                    text="Сначала выберите Mercedes.",
+                )
+                return
             self.ledger.set_setting(f"pending_beneficiary:{user_id}", "Автотранспорт")
-            self.ledger.set_setting(f"pending_vehicle:{user_id}", "Mercedes")
             self.ledger.set_setting(
                 f"pending_payment_method:{user_id}", payment_method
             )
@@ -2023,7 +2029,12 @@ class TelegramBot:
                     show_alert=True,
                 )
                 return
-            self.ledger.update_vehicle(expense_id, vehicle)
+            if not self.ledger.update_vehicle(expense_id, vehicle):
+                await self.api(
+                    "answerCallbackQuery", callback_query_id=callback["id"],
+                    text="Выбор для этого чека уже недоступен.", show_alert=True,
+                )
+                return
             await self.api(
                 "answerCallbackQuery",
                 callback_query_id=callback["id"],
@@ -2074,7 +2085,12 @@ class TelegramBot:
                     show_alert=True,
                 )
                 return
-            self.ledger.update_payment_method(expense_id, payment_method)
+            if not self.ledger.update_payment_method(expense_id, payment_method):
+                await self.api(
+                    "answerCallbackQuery", callback_query_id=callback["id"],
+                    text="Выбор для этого чека уже недоступен.", show_alert=True,
+                )
+                return
             label = (
                 "Безнал по договору"
                 if payment_method == "company_contract"
@@ -2243,7 +2259,12 @@ class TelegramBot:
                 show_alert=True,
             )
             return
-        self.ledger.update_beneficiary(expense_id, beneficiary)
+        if not self.ledger.update_beneficiary(expense_id, beneficiary):
+            await self.api(
+                "answerCallbackQuery", callback_query_id=callback["id"],
+                text="Выбор для этого чека уже недоступен.", show_alert=True,
+            )
+            return
         message = callback.get("message", {})
         if beneficiary == "Автотранспорт":
             await self.api(
@@ -2490,6 +2511,7 @@ class TelegramBot:
             else None
         ):
             self.ledger.delete_setting(f"pending_children:{user_id}")
+            self.ledger.delete_setting(f"pending_payment_method:{user_id}")
             if beneficiary == "Автотранспорт":
                 self.ledger.delete_setting(f"pending_beneficiary:{user_id}")
                 self.ledger.delete_setting(f"pending_vehicle:{user_id}")
@@ -2509,6 +2531,7 @@ class TelegramBot:
             self.ledger.delete_setting(f"pending_beneficiary:{user_id}")
             self.ledger.delete_setting(f"pending_children:{user_id}")
             self.ledger.delete_setting(f"pending_vehicle:{user_id}")
+            self.ledger.delete_setting(f"pending_payment_method:{user_id}")
             receipt_id = self.referenced_receipt_id(message)
             if receipt_id is None and self.asks_about_receipt_problem(text):
                 recent_receipt = self.ledger.get_setting("last_owner_receipt_id")

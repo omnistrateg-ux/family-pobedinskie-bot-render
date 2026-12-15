@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import unicodedata
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -151,6 +152,13 @@ class Ledger:
                     FOREIGN KEY(expense_id) REFERENCES expenses(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS rejected_photo_messages (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    expense_id INTEGER NOT NULL REFERENCES expenses(id),
+                    PRIMARY KEY(chat_id, message_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS receipt_photo_keys (
                     expense_id INTEGER PRIMARY KEY REFERENCES expenses(id),
                     chat_id INTEGER,
@@ -244,6 +252,31 @@ class Ledger:
                     ON expenses(receipt_group)
                 """
             )
+            # Older recovery code could reopen an explicit rejection on startup.
+            connection.execute(
+                """
+                UPDATE expenses SET status = 'rejected'
+                WHERE status = 'pending' AND rejection_reason IS NOT NULL
+                """
+            )
+            # Keep message replay protection for rejected attempts, but release
+            # their image keys so a corrected submission can be accounted for.
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO rejected_photo_messages(chat_id, message_id, expense_id)
+                SELECT k.chat_id, k.message_id, k.expense_id
+                FROM receipt_photo_keys k JOIN expenses e ON e.id = k.expense_id
+                WHERE e.status = 'rejected' AND e.rejection_reason IS NOT NULL
+                  AND k.chat_id IS NOT NULL AND k.message_id IS NOT NULL
+                """
+            )
+            connection.execute(
+                """
+                DELETE FROM receipt_photo_keys WHERE expense_id IN (
+                    SELECT id FROM expenses WHERE status = 'rejected' AND rejection_reason IS NOT NULL
+                )
+                """
+            )
         self._index_legacy_receipt_photos()
 
     def _index_legacy_receipt_photos(self) -> None:
@@ -257,6 +290,7 @@ class Ledger:
                 """
                 SELECT id, receipt_path FROM expenses
                 WHERE receipt_path IS NOT NULL AND receipt_path != ''
+                  AND (status != 'rejected' OR rejection_reason IS NULL)
                   AND id NOT IN (SELECT expense_id FROM receipt_photo_keys)
                 ORDER BY CASE status WHEN 'confirmed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
                          id
@@ -627,11 +661,13 @@ class Ledger:
     ) -> bool:
         if connection.execute(
             """
+            SELECT 1 FROM rejected_photo_messages WHERE chat_id = ? AND message_id = ?
+            UNION ALL
             SELECT 1 FROM receipt_photo_keys
             WHERE (chat_id = ? AND message_id = ?) OR file_unique_id = ? OR photo_sha256 = ?
             LIMIT 1
             """,
-            (chat_id, message_id, file_unique_id, photo_sha256),
+            (chat_id, message_id, chat_id, message_id, file_unique_id, photo_sha256),
         ).fetchone():
             return True
         # Older private messages were recorded as sender:message without a chat ID.
@@ -680,7 +716,7 @@ class Ledger:
         matches = connection.execute(
             """
             SELECT merchant FROM expenses
-            WHERE amount_kopecks = ? AND merchant IS NOT NULL
+            WHERE amount_kopecks = ? AND merchant IS NOT NULL AND status != 'rejected'
               AND julianday(created_at) BETWEEN julianday(?) - 1 AND julianday(?)
             """,
             (amount_kopecks, created_at, created_at),
@@ -744,6 +780,13 @@ class Ledger:
                 status=status,
                 created_at=created_at,
             )
+            if status == "rejected":
+                connection.execute(
+                    "INSERT INTO rejected_photo_messages VALUES (?, ?, ?)",
+                    (chat_id, message_id, expense_id),
+                )
+                self._insert_receipt_items(connection, expense_id, items)
+                return PhotoReceiptResult(expense_id)
             connection.execute(
                 """
                 INSERT INTO receipt_photo_keys(
@@ -853,12 +896,14 @@ class Ledger:
             )
             return expense_id
 
-    def update_beneficiary(self, expense_id: int, beneficiary: str) -> None:
+    def update_beneficiary(self, expense_id: int, beneficiary: str) -> bool:
         with self.connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE expenses
                 SET beneficiary = ?,
+                    vehicle = CASE WHEN ? = 'Автотранспорт' THEN vehicle END,
+                    payment_method = CASE WHEN ? = 'Автотранспорт' THEN payment_method END,
                     status = CASE
                         WHEN amount_kopecks IS NOT NULL
                          AND (
@@ -872,39 +917,42 @@ class Ledger:
                         WHEN amount_kopecks IS NOT NULL THEN 'pending'
                         ELSE 'rejected'
                     END
-                WHERE id = ?
+                WHERE id = ? AND status != 'rejected' AND rejection_reason IS NULL
                 """,
-                (beneficiary, beneficiary, expense_id),
+                (beneficiary, beneficiary, beneficiary, beneficiary, expense_id),
             )
+            return cursor.rowcount == 1
 
-    def update_vehicle(self, expense_id: int, vehicle: str) -> None:
+    def update_vehicle(self, expense_id: int, vehicle: str) -> bool:
         with self.connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE expenses
                 SET vehicle = ?,
                     payment_method = CASE
-                        WHEN ? != 'Mercedes' THEN COALESCE(payment_method, 'personal')
-                        ELSE payment_method
+                        WHEN ? != 'Mercedes' THEN 'personal'
+                        WHEN vehicle = 'Mercedes' THEN payment_method
                     END,
                     status = CASE
                         WHEN amount_kopecks IS NOT NULL
                          AND beneficiary != 'Не распределено'
-                         AND (? != 'Mercedes' OR payment_method IS NOT NULL)
+                         AND (? != 'Mercedes' OR (vehicle = 'Mercedes' AND payment_method IS NOT NULL))
                         THEN 'confirmed'
                         WHEN amount_kopecks IS NOT NULL THEN 'pending'
                         ELSE status
                     END
-                WHERE id = ?
+                WHERE id = ? AND status != 'rejected' AND rejection_reason IS NULL
+                  AND beneficiary = 'Автотранспорт'
                 """,
                 (vehicle, vehicle, vehicle, expense_id),
             )
+            return cursor.rowcount == 1
 
-    def update_payment_method(self, expense_id: int, payment_method: str) -> None:
+    def update_payment_method(self, expense_id: int, payment_method: str) -> bool:
         if payment_method not in {"personal", "company_contract"}:
             raise ValueError("Unknown payment method")
         with self.connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE expenses
                 SET payment_method = ?,
@@ -914,10 +962,12 @@ class Ledger:
                          AND vehicle IS NOT NULL THEN 'confirmed'
                         ELSE status
                     END
-                WHERE id = ?
+                WHERE id = ? AND status != 'rejected' AND rejection_reason IS NULL
+                  AND beneficiary = 'Автотранспорт' AND vehicle = 'Mercedes'
                 """,
                 (payment_method, expense_id),
             )
+            return cursor.rowcount == 1
 
     def company_contract_report(
         self, *, start_iso: str, end_iso: str
@@ -949,6 +999,7 @@ class Ledger:
                 UPDATE expenses
                 SET status = 'pending'
                 WHERE status = 'rejected'
+                  AND rejection_reason IS NULL
                   AND beneficiary = 'Не распределено'
                   AND amount_kopecks IS NOT NULL
                 """
@@ -957,6 +1008,7 @@ class Ledger:
                 """
                 SELECT * FROM expenses
                 WHERE status = 'pending'
+                  AND rejection_reason IS NULL
                   AND beneficiary = 'Не распределено'
                   AND amount_kopecks IS NOT NULL
                 ORDER BY id
@@ -1095,6 +1147,7 @@ class Ledger:
             params.append(end_iso)
         where = " AND ".join(filters)
         with self.connect() as connection:
+            connection.execute("BEGIN")
             rows = connection.execute(
                 f"""
                 SELECT expenses.*, bot_users.display_name AS sender_name
@@ -1149,7 +1202,26 @@ class Ledger:
                         ],
                     }
                 )
-            if receipt_id is None and result:
+            if receipt_id is None and (limit == 0 or len(result) == limit):
+                # Detail limits keep the prompt small. Aggregate the complete period.
+                totals = connection.execute(
+                    f"""
+                    SELECT expenses.created_at, expenses.beneficiary, expenses.category,
+                           expenses.payment_method, bot_users.display_name AS sender,
+                           expenses.amount_kopecks - expenses.refunded_kopecks AS net
+                    FROM expenses LEFT JOIN bot_users
+                      ON bot_users.telegram_user_id = expenses.telegram_user_id
+                    WHERE {where} AND expenses.amount_kopecks > expenses.refunded_kopecks
+                    """,
+                    params,
+                )
+                summary = self._expense_summary_record(
+                    {**dict(row), "record_type": "expense", "amount": Decimal(row["net"]) / 100}
+                    for row in totals
+                )
+                if result or summary["personal_expense_count"] or summary["company_contract_count"]:
+                    result.insert(0, summary)
+            elif receipt_id is None and result:
                 result.insert(0, self._expense_summary_record(result))
             if receipt_id is None:
                 movement_filters = ["cash_movements.status = 'confirmed'"]
@@ -1172,6 +1244,30 @@ class Ledger:
                     """,
                     [*movement_params, limit],
                 ).fetchall()
+                if len(movement_rows) == limit:
+                    totals = connection.execute(
+                        f"""
+                        SELECT cash_movements.telegram_user_id, bot_users.display_name,
+                               kind, SUM(amount_kopecks) AS total, COUNT(*) AS count
+                        FROM cash_movements LEFT JOIN bot_users
+                          ON bot_users.telegram_user_id = cash_movements.telegram_user_id
+                        WHERE {' AND '.join(movement_filters)}
+                          AND kind IN ('transfer', 'accounting', 'refund_card')
+                        GROUP BY cash_movements.telegram_user_id, kind
+                        """,
+                        movement_params,
+                    )
+                    result.extend(
+                        {
+                            "record_type": "cash_movement_summary",
+                            "sender_telegram_id": row["telegram_user_id"],
+                            "sender": row["display_name"],
+                            "kind": row["kind"],
+                            "total": str(Decimal(row["total"]) / 100),
+                            "count": row["count"],
+                        }
+                        for row in totals
+                    )
                 result.extend(
                     {
                         "record_type": "cash_movement",
@@ -1191,7 +1287,7 @@ class Ledger:
 
     @staticmethod
     def _expense_summary_record(
-        records: list[dict[str, object]],
+        records: Iterable[dict[str, object]],
     ) -> dict[str, object]:
         personal_total = Decimal("0")
         contract_total = Decimal("0")
@@ -1216,6 +1312,8 @@ class Ledger:
             if record.get("record_type") != "expense" or record.get("amount") is None:
                 continue
             amount = Decimal(str(record["amount"]))
+            if amount <= 0:
+                continue
             month = str(record.get("created_at") or "")[:7]
             if month:
                 month_bucket = available_months.setdefault(
