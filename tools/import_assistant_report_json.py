@@ -23,6 +23,8 @@ def source_key(
     record_type: str,
     record: dict[str, object],
     occurrence: int,
+    *,
+    legacy: bool = False,
 ) -> str:
     canonical = json.dumps(
         {
@@ -32,8 +34,8 @@ def source_key(
             "date": record["date"],
             "kind": record.get("kind"),
             "beneficiary": record.get("beneficiary"),
-            "amount": canonical_amount(record["amount"]),
-            "note": str(record.get("note") or "") or None,
+            "amount": str(record["amount"]) if legacy else canonical_amount(record["amount"]),
+            "note": record.get("note") if legacy else str(record.get("note") or "") or None,
             "occurrence": occurrence,
         },
         ensure_ascii=False,
@@ -82,10 +84,27 @@ def main() -> None:
                 record,
                 occurrence,
             )
+            # The older schema only retained this dimension in the source hash.
+            extra = record.get("beneficiary" if record_type == "cash_movement" else "kind")
+            extra_identity = json.dumps(extra, ensure_ascii=False) if extra is not None else None
+            legacy_keys = set()
+            if extra is not None:
+                fixed = canonical_amount(record["amount"])
+                forms = {str(record["amount"]), fixed, fixed.rstrip("0").rstrip(".")}
+                if fixed.endswith("0"):
+                    forms.add(fixed[:-1])
+                for amount in forms:
+                    for note in ([record["note"]] if record.get("note") else [None, ""]):
+                        legacy_keys.add(source_key(
+                            source_name, assistant_id, record_type,
+                            dict(record, amount=amount, note=note), occurrence, legacy=True,
+                        ))
             if record_type == "cash_movement":
                 record_id = ledger.import_cash_movement(
                     source_key=key,
                     occurrence=occurrence,
+                    extra_identity=extra_identity,
+                    legacy_keys=tuple(legacy_keys),
                     source_name=source_name,
                     source_row=int(record["source_row"]),
                     created_at=str(record["date"]),
@@ -99,6 +118,8 @@ def main() -> None:
                 record_id = ledger.import_expense(
                     source_key=key,
                     occurrence=occurrence,
+                    extra_identity=extra_identity,
+                    legacy_keys=tuple(legacy_keys),
                     source_name=source_name,
                     source_row=int(record["source_row"]),
                     created_at=str(record["date"]),

@@ -668,12 +668,13 @@ class TelegramBot:
 
     @staticmethod
     def parse_amount(text: str) -> Decimal | None:
-        normalized = text.strip().replace(" ", "").replace(",", ".")
-        normalized = re.sub(r"[^0-9.]", "", normalized)
-        try:
-            amount = Decimal(normalized)
-        except InvalidOperation:
+        match = re.fullmatch(
+            r"(\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?)\s*(?:₽|руб\.?|р\.?)?",
+            text.strip(), re.IGNORECASE,
+        )
+        if not match:
             return None
+        amount = Decimal("".join(match[1].split()).replace(",", "."))
         return amount if amount > 0 else None
 
     async def record_assistant_movement(
@@ -2349,7 +2350,8 @@ class TelegramBot:
                     chat_id, text.strip(), receipt_id=receipt_id
                 )
                 return
-        if user and user.role == "assistant" and text:
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.strip() else ""
+        if user and user.role == "assistant" and text and not command.startswith("/"):
             pending_kind = self.ledger.get_setting(f"pending_cash_kind:{user_id}")
             pending_refund = self.ledger.get_setting(f"pending_refund_expense:{user_id}")
             if pending_kind:
@@ -2384,7 +2386,6 @@ class TelegramBot:
         if custom_target and text:
             await self.handle_custom_period(chat_id, user_id, text, custom_target)
             return
-        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
         if command == "/help":
             await self.handle_help(chat_id, user_id)
         elif command == "/drivers":
@@ -2396,7 +2397,7 @@ class TelegramBot:
                 await self.handle_summary(chat_id)
             else:
                 await self.send_message(chat_id, "Полная сводка доступна только владельцу.")
-        elif text.startswith("/expense"):
+        elif command == "/expense":
             await self.handle_manual_expense(message)
         elif text.strip() == "📊 Кабинет владельца":
             if self.is_owner(user_id):

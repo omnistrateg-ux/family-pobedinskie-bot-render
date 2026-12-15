@@ -199,6 +199,11 @@ class Ledger:
                 """
             )
             connection.execute("BEGIN IMMEDIATE")
+            import_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(imported_records)")
+            }
+            if "extra_identity" not in import_columns:
+                connection.execute("ALTER TABLE imported_records ADD COLUMN extra_identity TEXT")
             expense_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(expenses)").fetchall()
@@ -754,6 +759,29 @@ class Ledger:
             )
             return PhotoReceiptResult(expense_id, possible_duplicate)
 
+    @staticmethod
+    def _import_key_exists(
+        connection: sqlite3.Connection,
+        source_key: str,
+        legacy_keys: tuple[str, ...],
+        extra_identity: str | None,
+    ) -> bool:
+        keys = (source_key, *legacy_keys)
+        placeholders = ",".join("?" for _ in keys)
+        match = connection.execute(
+            f"SELECT source_key, extra_identity FROM imported_records "
+            f"WHERE source_key IN ({placeholders}) LIMIT 1",
+            keys,
+        ).fetchone()
+        if match is None:
+            return False
+        if extra_identity is not None and match["extra_identity"] is None:
+            connection.execute(
+                "UPDATE imported_records SET extra_identity = ? WHERE source_key = ?",
+                (extra_identity, match["source_key"]),
+            )
+        return True
+
     def import_expense(
         self,
         *,
@@ -766,13 +794,12 @@ class Ledger:
         amount: Decimal,
         note: str | None,
         occurrence: int | None = None,
+        extra_identity: str | None = None,
+        legacy_keys: tuple[str, ...] = (),
     ) -> int | None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if connection.execute(
-                "SELECT 1 FROM imported_records WHERE source_key = ?",
-                (source_key,),
-            ).fetchone():
+            if self._import_key_exists(connection, source_key, legacy_keys, extra_identity):
                 return None
             # Older keys hashed the original spelling of the amount. Match their
             # stored kopecks, preserving repeated identical rows in one report.
@@ -781,10 +808,13 @@ class Ledger:
                 SELECT 1 FROM imported_records i JOIN expenses r ON r.id = i.record_id
                 WHERE i.source_name = ? AND i.record_type = 'expense'
                   AND r.telegram_user_id = ? AND r.created_at = ? AND r.beneficiary = ?
-                  AND r.amount_kopecks = ? AND r.note IS ?
+                  AND r.amount_kopecks = ? AND r.note IS ? AND i.extra_identity IS ?
                 LIMIT 1 OFFSET ?
                 """,
-                (source_name, telegram_user_id, created_at, beneficiary, int(amount * 100), note, occurrence),
+                (
+                    source_name, telegram_user_id, created_at, beneficiary,
+                    int(amount * 100), note, extra_identity, occurrence,
+                ),
             ).fetchone():
                 return None
             cursor = connection.execute(
@@ -809,8 +839,8 @@ class Ledger:
                 """
                 INSERT INTO imported_records(
                     source_key, source_name, source_row, record_type,
-                    record_id, imported_at
-                ) VALUES (?, ?, ?, 'expense', ?, ?)
+                    record_id, imported_at, extra_identity
+                ) VALUES (?, ?, ?, 'expense', ?, ?, ?)
                 """,
                 (
                     source_key,
@@ -818,6 +848,7 @@ class Ledger:
                     source_row,
                     expense_id,
                     datetime.now().astimezone().isoformat(timespec="seconds"),
+                    extra_identity,
                 ),
             )
             return expense_id
@@ -1393,13 +1424,12 @@ class Ledger:
         amount: Decimal,
         note: str | None,
         occurrence: int | None = None,
+        extra_identity: str | None = None,
+        legacy_keys: tuple[str, ...] = (),
     ) -> int | None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if connection.execute(
-                "SELECT 1 FROM imported_records WHERE source_key = ?",
-                (source_key,),
-            ).fetchone():
+            if self._import_key_exists(connection, source_key, legacy_keys, extra_identity):
                 return None
             # Older keys hashed the original spelling of the amount. Match their
             # stored kopecks, preserving repeated identical rows in one report.
@@ -1408,10 +1438,13 @@ class Ledger:
                 SELECT 1 FROM imported_records i JOIN cash_movements r ON r.id = i.record_id
                 WHERE i.source_name = ? AND i.record_type = 'cash_movement'
                   AND r.telegram_user_id = ? AND r.created_at = ? AND r.kind = ?
-                  AND r.amount_kopecks = ? AND r.note IS ?
+                  AND r.amount_kopecks = ? AND r.note IS ? AND i.extra_identity IS ?
                 LIMIT 1 OFFSET ?
                 """,
-                (source_name, telegram_user_id, created_at, kind, int(amount * 100), note, occurrence),
+                (
+                    source_name, telegram_user_id, created_at, kind,
+                    int(amount * 100), note, extra_identity, occurrence,
+                ),
             ).fetchone():
                 return None
             cursor = connection.execute(
@@ -1434,8 +1467,8 @@ class Ledger:
                 """
                 INSERT INTO imported_records(
                     source_key, source_name, source_row, record_type,
-                    record_id, imported_at
-                ) VALUES (?, ?, ?, 'cash_movement', ?, ?)
+                    record_id, imported_at, extra_identity
+                ) VALUES (?, ?, ?, 'cash_movement', ?, ?, ?)
                 """,
                 (
                     source_key,
@@ -1443,6 +1476,7 @@ class Ledger:
                     source_row,
                     movement_id,
                     datetime.now().astimezone().isoformat(timespec="seconds"),
+                    extra_identity,
                 ),
             )
             return movement_id
@@ -1461,9 +1495,7 @@ class Ledger:
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if event_key is not None and not self._consume_operation(
-                connection, event_key, f"pending_refund_expense:{telegram_user_id}", str(expense_id)
-            ):
+            if event_key is not None and not self._claim_event(connection, event_key):
                 return None
             expense = connection.execute(
                 """
@@ -1472,13 +1504,26 @@ class Ledger:
                 """,
                 (expense_id, telegram_user_id),
             ).fetchone()
+            error = None
             if not expense or expense["amount_kopecks"] is None:
-                raise ValueError("Исходный чек не найден")
-            remaining = int(expense["amount_kopecks"]) - int(expense["refunded_kopecks"] or 0)
-            if amount_kopecks > remaining:
-                raise ValueError(
-                    f"Возврат больше остатка по чеку ({Decimal(remaining) / 100:.2f} ₽)"
+                error = "Исходный чек не найден"
+            else:
+                remaining = int(expense["amount_kopecks"]) - int(expense["refunded_kopecks"] or 0)
+                if amount_kopecks > remaining:
+                    error = f"Возврат больше остатка по чеку ({Decimal(remaining) / 100:.2f} ₽)"
+            if error:
+                # A rejected Telegram message must never become a future income.
+                # Only its event key has been written. Keep the selection for correction.
+                if event_key is not None:
+                    connection.commit()
+                raise ValueError(error)
+            if event_key is not None:
+                consumed = connection.execute(
+                    "DELETE FROM settings WHERE key = ? AND value = ?",
+                    (f"pending_refund_expense:{telegram_user_id}", str(expense_id)),
                 )
+                if not consumed.rowcount:
+                    raise ValueError("Выбранная операция уже завершена или изменилась")
             cursor = connection.execute(
                 """
                 INSERT INTO cash_movements(

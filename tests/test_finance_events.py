@@ -173,3 +173,87 @@ def test_import_matches_old_keys_and_preserves_real_repetitions(bot, monkeypatch
     load([100, "100.00"])
     load(["100.0", 100])
     assert ledger.assistant_balance(2) == (200 if income else -200)
+
+
+def test_rejected_refund_cannot_be_replayed_as_income(bot):
+    receipt = expense(bot.ledger)
+    bot.ledger.set_setting("pending_refund_expense:2", str(receipt))
+    send(bot, 10, "600")
+    assert bot.ledger.get_setting("pending_refund_expense:2") == str(receipt)
+    send(bot, 11, "100")
+    send(bot, 12, "💳 Получила перевод")
+    bot.ledger = Ledger(bot.ledger.path)
+    send(bot, 10, "600")
+    assert bot.ledger.assistant_balance(2) == -400
+    assert bot.ledger.get_setting("pending_cash_kind:2") == "transfer"
+    send(bot, 13, "600")
+    assert bot.ledger.assistant_balance(2) == 200
+
+
+@pytest.mark.parametrize("command", ["/expense", "/expense@family_bot"])
+def test_manual_command_during_income_preserves_pending_operation(bot, command):
+    send(bot, 1, "💳 Получила перевод")
+    send(bot, 2, f"{command} 250 Вика")
+    send(bot, 2, f"{command} 250 Вика")
+    assert bot.ledger.assistant_balance(2) == -250
+    assert bot.ledger.get_setting("pending_cash_kind:2") == "transfer"
+    send(bot, 3, "1 000,50 ₽")
+    assert bot.ledger.assistant_balance(2) == Decimal("750.50")
+
+
+@pytest.mark.parametrize("text", ["чек 123", "/unknown 100", "-100", "100.001", "100 и 200"])
+def test_mixed_text_does_not_create_income(bot, text):
+    send(bot, 1, "💳 Получила перевод")
+    send(bot, 2, text)
+    assert bot.ledger.assistant_balance(2) == 0
+    assert bot.ledger.get_setting("pending_cash_kind:2") == "transfer"
+
+
+@pytest.mark.parametrize("income", [True, False])
+def test_import_preserves_extra_dimension_and_repeated_rows(bot, monkeypatch, income):
+    monkeypatch.setattr(importer, "load_settings", lambda: bot.settings)
+    rows = []
+    for i, label in enumerate(["a", "b", "b"], 1):
+        fields = dict(kind="transfer", beneficiary=label) if income else dict(
+            kind=label, beneficiary="Вика"
+        )
+        rows.append(dict(date="2026-01-01", amount=100, source_row=i, **fields))
+
+    def load(records):
+        payload = {
+            "assistant_id": 2, "source_name": "report",
+            "incomes" if income else "expenses": records,
+        }
+        monkeypatch.setattr(importer.sys, "stdin", io.StringIO(json.dumps(payload)))
+        importer.main()
+
+    load(rows[:1])
+    load(rows)
+    load([dict(row, amount="100.00") for row in reversed(rows)])
+    assert bot.ledger.assistant_balance(2) == (300 if income else -300)
+
+
+def test_import_migrates_old_kind_hash_and_restores_missing_row(bot, monkeypatch):
+    ledger = bot.ledger
+    rows = [
+        dict(date="2026-01-01", amount=100, beneficiary="Вика", kind=kind, source_row=i)
+        for i, kind in enumerate(["a", "b", "b"], 1)
+    ]
+    # The previous importer skipped the first b, then accepted its second occurrence.
+    for row, occurrence in [(rows[0], 0), (rows[2], 1)]:
+        ledger.import_expense(
+            source_key=importer.source_key("report", 2, "expense", row, occurrence, legacy=True),
+            source_name="report", source_row=row["source_row"], telegram_user_id=2,
+            created_at=row["date"], beneficiary="Вика", amount=Decimal(100), note=None,
+        )
+    with ledger.connect() as connection:
+        connection.execute("ALTER TABLE imported_records DROP COLUMN extra_identity")
+    monkeypatch.setattr(importer, "load_settings", lambda: bot.settings)
+    for _ in range(2):
+        payload = dict(
+            assistant_id=2, source_name="report",
+            expenses=[dict(row, amount="100.00") for row in rows],
+        )
+        monkeypatch.setattr(importer.sys, "stdin", io.StringIO(json.dumps(payload)))
+        importer.main()
+        assert ledger.assistant_balance(2) == -300
