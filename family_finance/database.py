@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import sqlite3
 import unicodedata
 import uuid
@@ -10,6 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .money import kopecks
 
 
 LOGGER = logging.getLogger(__name__)
@@ -552,15 +556,22 @@ class Ledger:
                 "SELECT 1 FROM finance_events WHERE event_key = ?", (event_key,)
             ).fetchone() is not None
 
-    def select_finance_operation(self, event_key: str, key: str, value: str) -> bool:
+    def select_finance_operation(
+        self, event_key: str, user_id: int, *, kind: str | None = None,
+        refund_id: int | None = None,
+    ) -> bool:
+        cash_key = f"pending_cash_kind:{user_id}"
+        refund_key = f"pending_refund_expense:{user_id}"
         with self.connect() as connection:
             if not self._claim_event(connection, event_key):
                 return False
-            connection.execute(
-                "INSERT INTO settings(key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+            connection.execute("DELETE FROM settings WHERE key IN (?, ?)", (cash_key, refund_key))
+            # Opening the refund picker cancels the previous input until a receipt is chosen.
+            if kind is not None or refund_id is not None:
+                connection.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?)",
+                    (cash_key, kind) if kind is not None else (refund_key, str(refund_id)),
+                )
             return True
 
     def _consume_operation(
@@ -600,7 +611,7 @@ class Ledger:
                 connection,
                 telegram_user_id=telegram_user_id,
                 beneficiary=beneficiary,
-                amount_kopecks=int(amount * 100) if amount is not None else None,
+                amount_kopecks=kopecks(amount) if amount is not None else None,
                 merchant=merchant,
                 category=category,
                 vehicle=vehicle,
@@ -746,7 +757,7 @@ class Ledger:
         items: tuple[object, ...],
         pending_settings: dict[str, str | None],
     ) -> PhotoReceiptResult:
-        amount_kopecks = int(amount * 100) if amount is not None else None
+        amount_kopecks = kopecks(amount) if amount is not None else None
         with self.connect() as connection:
             # Serialize the authoritative check and write across connections and processes.
             connection.execute("BEGIN IMMEDIATE")
@@ -825,6 +836,18 @@ class Ledger:
             )
         return True
 
+    @staticmethod
+    def validate_import_date(value: str) -> None:
+        # Restrict Python's ISO parser to timestamps SQLite can also read.
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+            r"(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?"
+            r"(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))?)?",
+            value,
+        ):
+            raise ValueError("Ожидается дата в формате ISO 8601")
+        datetime.fromisoformat(value)
+
     def import_expense(
         self,
         *,
@@ -840,6 +863,8 @@ class Ledger:
         extra_identity: str | None = None,
         legacy_keys: tuple[str, ...] = (),
     ) -> int | None:
+        self.validate_import_date(created_at)
+        amount_kopecks = kopecks(amount)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._import_key_exists(connection, source_key, legacy_keys, extra_identity):
@@ -856,7 +881,7 @@ class Ledger:
                 """,
                 (
                     source_name, telegram_user_id, created_at, beneficiary,
-                    int(amount * 100), note, extra_identity, occurrence,
+                    amount_kopecks, note, extra_identity, occurrence,
                 ),
             ).fetchone():
                 return None
@@ -871,7 +896,7 @@ class Ledger:
                     created_at,
                     telegram_user_id,
                     beneficiary,
-                    int(amount * 100),
+                    amount_kopecks,
                     beneficiary.lower(),
                     note,
                     f"import-{source_key}",
@@ -1024,7 +1049,7 @@ class Ledger:
         merchant: str | None,
         category: str | None,
     ) -> None:
-        amount_kopecks = int(amount * 100) if amount is not None else None
+        amount_kopecks = kopecks(amount) if amount is not None else None
         with self.connect() as connection:
             connection.execute(
                 """
@@ -1055,7 +1080,7 @@ class Ledger:
         def money_kopecks(value: object) -> int | None:
             if value is None:
                 return None
-            return int(Decimal(str(value)) * 100)
+            return kopecks(value, positive=False)
 
         for item in items:
             name = str(getattr(item, "name", "") or "").strip()
@@ -1353,7 +1378,13 @@ class Ledger:
         }
 
     def month_summary(self) -> list[tuple[str, Decimal, int]]:
-        month = datetime.now().astimezone().strftime("%Y-%m")
+        start = datetime.now(ZoneInfo("Europe/Moscow")).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        end = (
+            start.replace(year=start.year + 1, month=1)
+            if start.month == 12 else start.replace(month=start.month + 1)
+        )
         with self.connect() as connection:
             rows = connection.execute(
                 """
@@ -1361,13 +1392,14 @@ class Ledger:
                        COALESCE(SUM(amount_kopecks - refunded_kopecks), 0) AS total,
                        COUNT(DISTINCT receipt_group) AS count
                 FROM expenses
-                WHERE substr(created_at, 1, 7) = ? AND status = 'confirmed'
+                WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)
+                  AND status = 'confirmed'
                   AND amount_kopecks - refunded_kopecks > 0
                   AND COALESCE(payment_method, 'personal') != 'company_contract'
                 GROUP BY beneficiary
                 ORDER BY beneficiary
                 """,
-                (month,),
+                (start.isoformat(), end.isoformat()),
             ).fetchall()
         return [
             (str(row["beneficiary"]), Decimal(int(row["total"])) / 100, int(row["count"]))
@@ -1484,8 +1516,6 @@ class Ledger:
         created_at: str | None = None,
         event_key: str | None = None,
     ) -> int | None:
-        if amount <= 0:
-            raise ValueError("Amount must be positive")
         with self.connect() as connection:
             if event_key is not None and not self._consume_operation(
                 connection, event_key, f"pending_cash_kind:{telegram_user_id}", kind
@@ -1503,7 +1533,7 @@ class Ledger:
                     or datetime.now().astimezone().isoformat(timespec="seconds"),
                     telegram_user_id,
                     kind,
-                    int(amount * 100),
+                    kopecks(amount),
                     reference_expense_id,
                     note,
                 ),
@@ -1525,6 +1555,8 @@ class Ledger:
         extra_identity: str | None = None,
         legacy_keys: tuple[str, ...] = (),
     ) -> int | None:
+        self.validate_import_date(created_at)
+        amount_kopecks = kopecks(amount)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._import_key_exists(connection, source_key, legacy_keys, extra_identity):
@@ -1541,7 +1573,7 @@ class Ledger:
                 """,
                 (
                     source_name, telegram_user_id, created_at, kind,
-                    int(amount * 100), note, extra_identity, occurrence,
+                    amount_kopecks, note, extra_identity, occurrence,
                 ),
             ).fetchone():
                 return None
@@ -1556,7 +1588,7 @@ class Ledger:
                     created_at,
                     telegram_user_id,
                     kind,
-                    int(amount * 100),
+                    amount_kopecks,
                     note,
                 ),
             )
@@ -1587,9 +1619,7 @@ class Ledger:
         amount: Decimal,
         event_key: str | None = None,
     ) -> int | None:
-        if amount <= 0:
-            raise ValueError("Сумма должна быть больше нуля")
-        amount_kopecks = int(amount * 100)
+        amount_kopecks = kopecks(amount)
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

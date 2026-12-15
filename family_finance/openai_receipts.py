@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from .money import kopecks
+
 
 @dataclass(frozen=True)
 class ReceiptItem:
@@ -34,6 +36,15 @@ def _decimal_or_none(value: object) -> Decimal | None:
     try:
         return Decimal(str(value))
     except (InvalidOperation, ValueError):
+        return None
+
+
+def _item_money(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        return Decimal(kopecks(value, positive=False)) / 100
+    except ValueError:
         return None
 
 
@@ -117,7 +128,7 @@ async def recognize_receipt(
     if not output_text:
         raise ValueError("OpenAI response did not contain output_text")
 
-    parsed = json.loads(output_text)
+    parsed = json.loads(output_text, parse_float=Decimal)
     is_receipt = bool(parsed.get("is_receipt", True))
     if not is_receipt:
         return ReceiptData(
@@ -139,8 +150,8 @@ async def recognize_receipt(
             ReceiptItem(
                 name=name,
                 quantity=_decimal_or_none(raw_item.get("quantity")),
-                unit_price=_decimal_or_none(raw_item.get("unit_price")),
-                total=_decimal_or_none(raw_item.get("total")),
+                unit_price=_item_money(raw_item.get("unit_price")),
+                total=_item_money(raw_item.get("total")),
             )
         )
     return ReceiptData(

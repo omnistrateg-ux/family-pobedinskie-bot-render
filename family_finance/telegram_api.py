@@ -7,7 +7,7 @@ import io
 import logging
 import re
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -17,6 +17,7 @@ import httpx
 
 from .config import Settings
 from .database import Expense, Ledger
+from .money import kopecks
 from .local_receipts import recognize_receipt_locally
 from .openai_receipts import ReceiptData, answer_finance_question, recognize_receipt
 
@@ -675,7 +676,11 @@ class TelegramBot:
         if not match:
             return None
         amount = Decimal("".join(match[1].split()).replace(",", "."))
-        return amount if amount > 0 else None
+        try:
+            kopecks(amount)
+        except ValueError:
+            return None
+        return amount
 
     async def record_assistant_movement(
         self, chat_id: int, user_id: int, kind: str, amount: Decimal, event_key: str
@@ -774,8 +779,8 @@ class TelegramBot:
             for expense in expenses:
                 created = datetime.fromisoformat(expense.created_at)
                 amount = (
-                    f"{expense.amount:,.2f} ₽".replace(",", " ")
-                    if expense.amount is not None
+                    f"{expense.net_amount:,.2f} ₽".replace(",", " ")
+                    if expense.net_amount is not None
                     else "сумма не указана"
                 )
                 sender = self.owner_target_name(str(expense.telegram_user_id))
@@ -1034,7 +1039,7 @@ class TelegramBot:
             "📊 Расходы",
             "💬 Вопрос",
             "💬 Спросить бухгалтера",
-            "ℙ️ Помощь",
+            "ℹ️ Помощь",
             "Несколько детей",
             *BENEFICIARIES,
             *VEHICLES,
@@ -1528,7 +1533,7 @@ class TelegramBot:
         if not rows:
             await self.send_message(chat_id, "В текущем месяце расходов пока нет.")
             return
-        lines = ["Расходы за текущий месяц:"]
+        lines = ["Расходы всех участников за текущий месяц без оплаты по договору:"]
         grand_total = Decimal("0")
         for beneficiary, total, count in rows:
             grand_total += total
@@ -1545,10 +1550,9 @@ class TelegramBot:
                 chat_id, "Формат: /expense 10890 Марик спорт Триал-Спорт"
             )
             return
-        try:
-            amount = Decimal(parts[1].replace(",", "."))
-        except InvalidOperation:
-            await self.send_message(chat_id, "Не удалось понять сумму.")
+        amount = self.parse_amount(parts[1])
+        if amount is None:
+            await self.send_message(chat_id, "Введите положительную сумму с точностью до копейки.")
             return
         beneficiary = parts[2].capitalize()
         if beneficiary not in BENEFICIARIES:
@@ -1831,6 +1835,8 @@ class TelegramBot:
             else:
                 local = await recognize_receipt_locally(local_path)
                 receipt = ReceiptData(True, local.amount, local.merchant, local.category)
+            if receipt.amount is not None:
+                kopecks(receipt.amount)
         except Exception:
             if self.settings.openai_api_key:
                 LOGGER.exception("Receipt recognition failed")
@@ -2176,7 +2182,7 @@ class TelegramBot:
                 )
                 return
             if not self.ledger.select_finance_operation(
-                f"callback:{callback['id']}", f"pending_refund_expense:{user_id}", str(expense_id)
+                f"callback:{callback['id']}", user_id, refund_id=expense_id
             ):
                 await self.api("answerCallbackQuery", callback_query_id=callback["id"])
                 return
@@ -2372,9 +2378,18 @@ class TelegramBot:
                 )
                 return
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.strip() else ""
-        if user and user.role == "assistant" and text and not command.startswith("/"):
+        operation_buttons = {
+            "💳 Получила перевод", "🏢 Взяла из бухгалтерии", "↩️ Возврат на карту",
+        }
+        if (
+            user and user.role == "assistant" and text
+            and not command.startswith("/") and text.strip() not in operation_buttons
+        ):
             pending_kind = self.ledger.get_setting(f"pending_cash_kind:{user_id}")
             pending_refund = self.ledger.get_setting(f"pending_refund_expense:{user_id}")
+            if pending_kind and pending_refund:
+                await self.send_message(chat_id, "Выберите операцию заново перед вводом суммы.")
+                return
             if pending_kind:
                 amount = self.parse_amount(text)
                 if amount is None:
@@ -2456,19 +2471,21 @@ class TelegramBot:
         elif text.strip() == "💳 Получила перевод":
             if user and user.role == "assistant":
                 if not self.ledger.select_finance_operation(
-                    event_key, f"pending_cash_kind:{user_id}", "transfer"
+                    event_key, user_id, kind="transfer"
                 ):
                     return
                 await self.send_message(chat_id, "Введите сумму полученного перевода.")
         elif text.strip() == "🏢 Взяла из бухгалтерии":
             if user and user.role == "assistant":
                 if not self.ledger.select_finance_operation(
-                    event_key, f"pending_cash_kind:{user_id}", "accounting"
+                    event_key, user_id, kind="accounting"
                 ):
                     return
                 await self.send_message(chat_id, "Введите сумму, полученную из бухгалтерии.")
         elif text.strip() == "↩️ Возврат на карту":
             if user and user.role == "assistant":
+                if not self.ledger.select_finance_operation(event_key, user_id):
+                    return
                 recent = self.ledger.recent_expenses(user_id)
                 if recent:
                     await self.send_message(

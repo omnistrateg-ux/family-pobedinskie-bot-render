@@ -8,13 +8,11 @@ from decimal import Decimal
 
 from family_finance.config import load_settings
 from family_finance.database import Ledger
+from family_finance.money import kopecks
 
 
 def canonical_amount(value: object) -> str:
-    amount = Decimal(str(value))
-    if not amount.is_finite() or amount != amount.quantize(Decimal("0.01")):
-        raise ValueError("Expected a finite amount in whole kopecks")
-    return format(amount, ".2f")
+    return format(Decimal(kopecks(value)) / 100, ".2f")
 
 
 def source_key(
@@ -45,9 +43,19 @@ def source_key(
 
 
 def main() -> None:
-    payload = json.load(sys.stdin)
+    payload = json.load(sys.stdin, parse_float=Decimal)
     assistant_id = int(payload["assistant_id"])
     source_name = str(payload["source_name"])
+    # Validate the entire input before committing even the first row.
+    for section in ("incomes", "expenses"):
+        for record in payload.get(section, []):
+            try:
+                kopecks(record["amount"])
+                Ledger.validate_import_date(record["date"])
+                int(record["source_row"])
+                record["kind" if section == "incomes" else "beneficiary"]
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"{section}, строка {record.get('source_row')}: {error}") from error
     ledger = Ledger(load_settings().database_path)
     user = ledger.get_user(assistant_id)
     if not user or user.role != "assistant" or not user.active:

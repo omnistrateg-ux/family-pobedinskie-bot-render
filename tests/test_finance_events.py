@@ -257,3 +257,151 @@ def test_import_migrates_old_kind_hash_and_restores_missing_row(bot, monkeypatch
         monkeypatch.setattr(importer.sys, "stdin", io.StringIO(json.dumps(payload)))
         importer.main()
         assert ledger.assistant_balance(2) == -300
+
+
+def test_switch_income_to_refund_and_back(bot):
+    receipt = expense(bot.ledger)
+    callback = {
+        "id": "refund-selection", "from": {"id": 2}, "message": {"chat": {"id": 2}},
+        "data": f"refund:{receipt}",
+    }
+    send(bot, 1, "💳 Получила перевод")
+    send(bot, 2, "↩️ Возврат на карту")
+    assert bot.ledger.get_setting("pending_cash_kind:2") is None
+    asyncio.run(bot.handle_callback(callback))
+    send(bot, 3, "100")
+    assert bot.ledger.get_expense(receipt).refunded == 100
+    asyncio.run(bot.handle_callback(dict(callback, id="second")))
+    send(bot, 4, "🏢 Взяла из бухгалтерии")
+    asyncio.run(bot.handle_callback(dict(callback, id="second")))
+    assert bot.ledger.get_setting("pending_refund_expense:2") is None
+    send(bot, 5, "150")
+    summary = bot.ledger.assistant_summary(2, "2000-01-01", "2100-01-01")
+    assert (summary["transfer"], summary["refund"], summary["accounting"]) == (0, 100, 150)
+    assert summary["balance"] == -250
+
+
+def test_conflicting_legacy_selection_requires_new_choice(bot):
+    bot.ledger.set_setting("pending_cash_kind:2", "transfer")
+    bot.ledger.set_setting("pending_refund_expense:2", str(expense(bot.ledger)))
+    send(bot, 1, "100")
+    assert bot.ledger.assistant_balance(2) == -500
+    send(bot, 2, "💳 Получила перевод")
+    send(bot, 3, "100")
+    assert bot.ledger.assistant_balance(2) == -400
+    assert bot.ledger.get_setting("pending_refund_expense:2") is None
+
+
+@pytest.mark.parametrize("value", ["-500", "0", "NaN", "Infinity", "100.999", "92233720368547758.08"])
+def test_invalid_manual_amount_does_not_change_balance(bot, value):
+    send(bot, 1, f"/expense {value} Вика")
+    assert "положительную сумму" in bot.send_message.await_args.args[1]
+    with pytest.raises(ValueError):
+        bot.ledger.add_expense(
+            telegram_user_id=2, beneficiary="Вика", amount=Decimal(value), status="confirmed"
+        )
+    assert bot.ledger.assistant_balance(2) == 0
+    assert bot.ledger.get_expense(1) is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"amount": "-5"}, {"amount": "NaN"}, {"amount": "0.001"},
+    {"date": "01.12.2026"}, {"date": "2026-02-29"}, {"date": "2026-12-01T25:00"},
+])
+def test_bad_import_row_prevents_partial_report(bot, monkeypatch, bad):
+    monkeypatch.setattr(importer, "load_settings", lambda: bot.settings)
+    record = dict(amount="100.50", date="2026-01-01T10:00:00+03:00", source_row=1)
+    payload = dict(
+        assistant_id=2, source_name="report",
+        incomes=[dict(record, kind="transfer")],
+        expenses=[dict(record, beneficiary="Офис", source_row=2) | bad],
+    )
+    monkeypatch.setattr(importer.sys, "stdin", io.StringIO(json.dumps(payload)))
+    with pytest.raises(ValueError, match="строка 2"):
+        importer.main()
+    assert bot.ledger.assistant_balance(2) == 0
+    with bot.ledger.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM imported_records").fetchone()[0] == 0
+
+
+def test_report_shows_net_expense_after_partial_refund(bot):
+    from datetime import datetime
+
+    receipt = expense(bot.ledger)
+    bot.ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal("100.01"))
+    asyncio.run(bot.send_owner_report(
+        1, "2", datetime(2000, 1, 1), datetime(2100, 1, 1), "Всё время", show_receipts=True,
+    ))
+    text = bot.send_message.await_args.args[1]
+    assert text.count("399.99 ₽") == 2
+    assert "500.00 ₽" not in text
+
+
+def test_help_is_not_saved_in_owner_memory():
+    assert not TelegramBot.should_remember_owner_text("ℹ️ Помощь")
+
+
+def test_summary_uses_moscow_month_and_all_participants(bot, monkeypatch):
+    from datetime import datetime
+    from family_finance import database
+
+    class December(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 5, tzinfo=tz)
+
+    monkeypatch.setattr(database, "datetime", December)
+    bot.ledger.upsert_user(telegram_user_id=3, role="driver", display_name="Test", beneficiary=None)
+    for sender, date in [(2, "2026-11-30T21:00:00Z"), (3, "2026-12-01"), (3, "2026-12-31T21:00:00Z")]:
+        bot.ledger.add_expense(
+            telegram_user_id=sender, amount=Decimal(100), status="confirmed",
+            beneficiary="Вика", created_at=date,
+        )
+    asyncio.run(bot.handle_summary(1))
+    text = bot.send_message.await_args.args[1]
+    assert "всех участников" in text and "Итого: 200.00 ₽" in text
+    assert bot.ledger.report(
+        start_iso="2026-12-01T00:00:00+03:00", end_iso="2027-01-01T00:00:00+03:00",
+        drivers_only=True,
+    )[1:] == (100, 1)
+
+
+def test_empty_refund_picker_cancels_pending_income(bot):
+    send(bot, 1, "💳 Получила перевод")
+    send(bot, 2, "↩️ Возврат на карту")
+    assert bot.ledger.get_setting("pending_cash_kind:2") is None
+    send(bot, 3, "100")
+    assert bot.ledger.assistant_balance(2) == 0
+
+
+def test_fractional_kopecks_never_change_refunds_or_income(bot):
+    receipt = expense(bot.ledger)
+    with pytest.raises(ValueError):
+        bot.ledger.add_refund(telegram_user_id=2, expense_id=receipt, amount=Decimal("3.456"))
+    with pytest.raises(ValueError):
+        bot.ledger.add_cash_movement(telegram_user_id=2, kind="transfer", amount=Decimal("0.001"))
+    assert bot.ledger.assistant_balance(2) == -500
+    assert bot.ledger.get_expense(receipt).refunded == 0
+
+
+def test_invalid_recognized_amount_leaves_selection_and_balance(bot, monkeypatch):
+    from family_finance.local_receipts import LocalReceiptData
+
+    monkeypatch.setattr(
+        "family_finance.telegram_api.recognize_receipt_locally",
+        AsyncMock(return_value=LocalReceiptData(Decimal("100.999"), "Test", "Test", "")),
+    )
+    bot.ledger.set_setting("pending_beneficiary:2", "Офис")
+    bot.api.return_value = {"file_path": "test.jpg"}
+    bot.client.get = AsyncMock()
+    bot.client.get.return_value.content = b"test"
+    from unittest.mock import Mock
+    bot.client.get.return_value.raise_for_status = Mock()
+    bot.send_photo = AsyncMock()
+    asyncio.run(bot.handle_photo({
+        "message_id": 11, "chat": {"id": 2}, "from": {"id": 2},
+        "caption": "Обед", "photo": [{"file_id": "test"}],
+    }))
+    assert bot.ledger.get_expense(1).status == "rejected"
+    assert bot.ledger.get_setting("pending_beneficiary:2") == "Офис"
+    assert bot.ledger.assistant_balance(2) == 0
