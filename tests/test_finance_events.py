@@ -707,3 +707,49 @@ def test_advance_is_gross_subset_on_payment_day_only(bot):
     assert ledger.assistant_balance(2) == -180
     covered = ledger.assistant_summary(2, "2027-01-01", "2027-01-03")
     assert covered["spent"] == covered["advances"] == 0
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("37310.86", "🟢 +37 310,86 ₽"),
+    ("-37310.86", "🔴 −37 310,86 ₽"),
+    ("0", "⚪ 0,00 ₽"),
+])
+def test_balance_sign_in_owner_report_and_assistant_menu(bot, value, expected):
+    bot.ledger.add_cash_movement(telegram_user_id=2, kind="opening_balance",
+                                 amount=Decimal(value), created_at="2020-01-01")
+    send(bot, 1, "💰 Мой остаток")
+    assert bot.send_message.await_args.args[1] == f"Текущий остаток: {expected}"
+    asyncio.run(bot.send_owner_assistant_report(1, 2))
+    assert bot.send_message.await_args.args[1].count(expected) == 3
+
+
+def test_transfer_display_keeps_decimal_comma_for_both_recipients(bot):
+    send(bot, 1, "💳 Получила перевод")
+    send(bot, 2, "1234,56")
+    for call in bot.send_message.await_args_list[-2:]:
+        assert "🟢 +1 234,56 ₽" in call.args[1]
+
+
+def test_ai_balance_references_and_previous_reply():
+    from family_finance.openai_receipts import _balance_fields, _render_balances
+
+    row = dict(record_type="assistant_balance", current="37310.86", opening=None, closing=None)
+    fields = _balance_fields([row])
+    original = "Текущий остаток у Кристины — 37 310,86 руб."
+    assert _render_balances(original, fields) == "Текущий остаток: 🟢 +37 310,86 ₽"
+    assert "current_display" not in row
+    context = [row, dict(row, current="-100", opening="0", closing="-5.50")]
+    fields = _balance_fields(context)
+    text = "Остаток — [[BAL0:current]] ₽, [[BAL1:current]]\n[[BAL1:opening]] и [[BAL1:closing]]"
+    assert _render_balances(text, fields) == (
+        "Остаток: 🟢 +37 310,86 ₽, 🔴 −100,00 ₽\n⚪ 0,00 ₽ и 🔴 −5,50 ₽"
+    )
+    unrelated = "После перевода баланс вырос на 100 ₽."
+    assert _render_balances(unrelated, fields) == unrelated
+    assert "не определён" in _render_balances("[[BAL5:current]]", fields)
+    assert _balance_fields([{"record_type": "expense"}, row]) == {"[[BAL0:current]]": Decimal("37310.86")}
+    for suffix in (" рублей", " рубля", " руб.", " рубль", "\u202f₽"):
+        assert _render_balances("[[BAL1:current]]" + suffix, fields) == "🔴 −100,00 ₽"
+    assert _render_balances("- [[BAL1:opening]] – [[BAL1:closing]]", fields) == (
+        "- ⚪ 0,00 ₽ – 🔴 −5,50 ₽"
+    )

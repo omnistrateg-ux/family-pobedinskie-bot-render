@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -10,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .money import kopecks
+from .money import format_balance, kopecks
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,51 @@ async def recognize_receipt(
     )
 
 
+def _balance_fields(context: list[dict[str, object]]) -> dict[str, Decimal]:
+    fields = {}
+    assistant_index = 0
+    for index, row in enumerate(context):
+        if row.get("record_type") != "assistant_balance":
+            continue
+        row = context[index] = row.copy()
+        for key in ("current", "opening", "closing"):
+            if row.get(key) is not None:
+                marker = f"[[BAL{assistant_index}:{key}]]"
+                fields[marker] = Decimal(str(row[key]))
+                row[key + "_display"] = marker
+        assistant_index += 1
+    return fields
+
+
+def _render_balances(text: str, fields: dict[str, Decimal]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        value = fields.get(match[1])
+        if value is None:
+            return "⚠️ Остаток не определён"
+        return format_balance(value)
+
+    # Compatibility with the old single-assistant reply. Never reinterpret
+    # numbers in explanations, period reports or mixed expense questions.
+    if len(fields) == 1 and next(iter(fields)).endswith(":current]]"):
+        plain = re.fullmatch(
+            r"(?:Текущий\s+)?(?:остаток|баланс)(?: у [а-яёa-z]+)?\s*[:—–]?\s*"
+            r"(?P<amount>[+−-]?\d(?:[ \u00a0\u202f]?\d)*(?:[.,]\d{1,2})?)"
+            r"\s*(?:₽|руб(?:лей|ля|ль)?)\.?", text, flags=re.I,
+        )
+        if plain:
+            amount = re.sub(r"\s", "", plain["amount"]).replace(",", ".").replace("−", "-")
+            current = next(iter(fields.values()))
+            if Decimal(amount) == current:
+                return f"Текущий остаток: {format_balance(current)}"
+
+    # A model may still insert punctuation or a currency next to a reference.
+    text = re.sub(r"(?<=\w)[ \t]+[—–-][ \t]+(?=\[\[BAL)", ": ", text)
+    return re.sub(
+        r"[−+\-]?(\[\[BAL\d+:[a-z]+\]\])(?:[ \u00a0\u202f]*(?:₽|руб(?:лей|ля|ль)\b|руб\b\.?))?",
+        replace, text,
+    )
+
+
 async def answer_finance_question(
     question: str,
     *,
@@ -175,6 +221,8 @@ async def answer_finance_question(
     api_key: str,
     model: str,
 ) -> str:
+    context = list(context)
+    fields = _balance_fields(context)
     today_moscow = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
     payload = {
         "model": model,
@@ -207,6 +255,10 @@ async def answer_finance_question(
                             "Для остатка помощника используй готовую запись assistant_balance: "
                             "current — сейчас, opening и closing — на начало и конец периода. "
                             "Не пересчитывай эти числа по деталям, они могут быть неполными. "
+                            "В ответе вместо суммы остатка всегда дословно вставляй маркер "
+                            "current_display, opening_display или closing_display из нужной "
+                            "записи. Без тире, знаков, валюты и числа рядом с маркером. "
+                            "Копируй точное значение поля с суффиксом _display из JSON. "
                             "Последний opening_balance заменяет всю предыдущую историю. "
                             "В receipt_amounts_by_sender указаны личные списания до возвратов "
                             "и сумма возвратов по этим чекам независимо от даты возврата. "
@@ -266,5 +318,6 @@ async def answer_finance_question(
                     break
     if not output_text:
         raise ValueError("OpenAI response did not contain output_text")
-    return str(output_text).strip().replace("**", "").replace("__", "")
+    text = str(output_text).strip().replace("**", "").replace("__", "")
+    return _render_balances(text, fields)
 

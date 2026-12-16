@@ -18,7 +18,7 @@ import httpx
 from .advances import HELP as ADVANCE_HELP, parse_advance
 from .config import Settings
 from .database import Expense, Ledger
-from .money import kopecks
+from .money import format_balance, format_rubles, kopecks
 from .reconciliation import reconcile
 from .local_receipts import recognize_receipt_locally
 from .openai_receipts import ReceiptData, answer_finance_question, recognize_receipt
@@ -644,21 +644,20 @@ class TelegramBot:
             end.isoformat(timespec="seconds"),
         )
         name = self.owner_target_name(str(assistant_id))
-        money = lambda value: f"{value:,.2f} ₽".replace(",", " ")
         await self.send_message(
             chat_id,
             f"👩‍💼 {name}\n"
             f"Период: {label}\n\n"
-            f"Начальный остаток: {money(summary['opening'])}\n"
-            f"Получила переводами: {money(summary['transfer'])}\n"
-            f"Взяла из бухгалтерии: {money(summary['accounting'])}\n"
-            f"Возвраты на карту: {money(summary['refund'])}\n"
-            f"Списано по чекам до возвратов: {money(summary['spent'])}\n"
-            f"В том числе {money(summary['advances'])} авансами\n"
+            f"Начальный остаток: {format_balance(summary['opening'])}\n"
+            f"Получила переводами: {format_rubles(summary['transfer'])}\n"
+            f"Взяла из бухгалтерии: {format_rubles(summary['accounting'])}\n"
+            f"Возвраты на карту: {format_rubles(summary['refund'])}\n"
+            f"Списано по чекам до возвратов: {format_rubles(summary['spent'])}\n"
+            f"В том числе {format_rubles(summary['advances'])} авансами\n"
             f"Чеков: {summary['count']}\n"
-            f"Корректировка по остаткам: {money(summary['adjustment'])}\n"
-            f"Остаток на конец периода: {money(summary['closing'])}\n\n"
-            f"Текущий остаток: {money(summary['balance'])}",
+            f"Корректировка по остаткам: {format_rubles(summary['adjustment'])}\n"
+            f"Остаток на конец периода: {format_balance(summary['closing'])}\n\n"
+            f"Текущий остаток: {format_balance(summary['balance'])}",
             {
                 "inline_keyboard": [
                     [
@@ -706,8 +705,8 @@ class TelegramBot:
         balance = self.ledger.assistant_balance(user_id)
         await self.send_message(
             chat_id,
-            f"✅ Записано: {label.lower()} — {amount:,.2f} ₽.\n"
-            f"Текущий остаток: {balance:,.2f} ₽".replace(",", " "),
+            f"✅ Записано: {label.lower()} {format_rubles(amount)}.\n"
+            f"Текущий остаток: {format_balance(balance)}",
             self.assistant_keyboard(),
         )
         owner_id = self.owner_id()
@@ -716,8 +715,8 @@ class TelegramBot:
             await self.send_message(
                 owner_id,
                 f"👩‍💼 {user.display_name if user else user_id}\n"
-                f"{label}: {amount:,.2f} ₽\n"
-                f"Операция №{movement_id}. Остаток: {balance:,.2f} ₽".replace(",", " "),
+                f"{label}: {format_rubles(amount)}\n"
+                f"Операция №{movement_id}. Остаток: {format_balance(balance)}",
             )
 
     async def record_assistant_refund(
@@ -738,9 +737,9 @@ class TelegramBot:
         remaining = updated.net_amount if updated else Decimal("0")
         await self.send_message(
             chat_id,
-            f"✅ Возврат {amount:,.2f} ₽ записан к чеку №{expense_id}.\n"
-            f"Остаток расхода по чеку: {remaining:,.2f} ₽.\n"
-            f"Текущий остаток на карте: {balance:,.2f} ₽".replace(",", " "),
+            f"✅ Возврат {format_rubles(amount)} записан к чеку №{expense_id}.\n"
+            f"Остаток расхода по чеку: {format_rubles(remaining)}.\n"
+            f"Текущий остаток на карте: {format_balance(balance)}",
             self.assistant_keyboard(),
         )
         owner_id = self.owner_id()
@@ -751,9 +750,9 @@ class TelegramBot:
                 f"↩️ Возврат на карту помощника\n"
                 f"Помощник: {user.display_name if user else user_id}\n"
                 f"Исходный чек: №{expense_id} · {expense.beneficiary if expense else ''}\n"
-                f"Возвращено: {amount:,.2f} ₽\n"
-                f"Осталось расходом: {remaining:,.2f} ₽\n"
-                f"Операция №{movement_id}.".replace(",", " "),
+                f"Возвращено: {format_rubles(amount)}\n"
+                f"Осталось расходом: {format_rubles(remaining)}\n"
+                f"Операция №{movement_id}.",
             )
 
     async def send_owner_report(
@@ -2542,7 +2541,7 @@ class TelegramBot:
                 balance = self.ledger.assistant_balance(user_id)
                 await self.send_message(
                     chat_id,
-                    f"Текущий остаток: {balance:,.2f} ₽".replace(",", " "),
+                    f"Текущий остаток: {format_balance(balance)}",
                     self.assistant_keyboard(),
                 )
         elif user and user.role == "assistant" and text.strip() in ASSISTANT_CATEGORIES:

@@ -11,6 +11,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .database import Ledger
+from .money import format_balance, format_rubles
 
 if TYPE_CHECKING:
     from .telegram_api import TelegramBot
@@ -19,8 +20,8 @@ MOSCOW = ZoneInfo("Europe/Moscow")
 LOG = logging.getLogger(__name__)
 
 
-def rub(value: int) -> str:
-    return f"{Decimal(value) / 100:,.2f} ₽".replace(",", " ")
+def balance_rub(value: int) -> str:
+    return format_balance(Decimal(value) / 100)
 
 
 def check_day(ledger: Ledger, uid: int, day: date, prior: int | None):
@@ -59,10 +60,10 @@ def check_day(ledger: Ledger, uid: int, day: date, prior: int | None):
             ).fetchone():
                 issues.append(f"Повторный идентификатор чека №{number}")
         if prior is not None and prior != opening:
-            issues.append(f"Остаток за прошлые дни изменился с {rub(prior)} до {rub(opening)}")
+            issues.append(f"Остаток за прошлые дни изменился с {balance_rub(prior)} до {balance_rub(opening)}")
         if expected != closing:
-            issues.append(f"По операциям {rub(expected)}, по учёту {rub(closing)}. "
-                          f"Разница {rub(closing - expected)}. Проверьте ввод остатка")
+            issues.append(f"По операциям {balance_rub(expected)}, по учёту {balance_rub(closing)}. "
+                          f"Разница {format_rubles(Decimal(closing - expected) / 100)}. Проверьте ввод остатка")
     return closing, issues
 
 

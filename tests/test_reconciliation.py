@@ -49,8 +49,8 @@ def test_closed_day_no_noise_and_late_change(bot):
     add(bot, "late", status="confirmed")
     run(bot, 3)
     bot.send_message.assert_awaited_once()
-    assert "2.55 ₽" in bot.send_message.await_args.args[1]
-    assert "-0.90 ₽" in bot.send_message.await_args.args[1]
+    assert "🟢 +2,55 ₽" in bot.send_message.await_args.args[1]
+    assert "🔴 −0,90 ₽" in bot.send_message.await_args.args[1]
 
 
 def test_snapshot_midnight_alert_once_after_restart(bot):
@@ -63,7 +63,7 @@ def test_snapshot_midnight_alert_once_after_restart(bot):
     run(bot)
     bot.send_message.assert_awaited_once()
     owner, text = bot.send_message.await_args.args
-    assert owner == 1 and "50.00 ₽" in text and "01.06.2026" in text
+    assert owner == 1 and "🟢 +50,00 ₽" in text and "01.06.2026" in text
 
 
 def test_repeated_group_concurrent_and_retry(bot, monkeypatch):
