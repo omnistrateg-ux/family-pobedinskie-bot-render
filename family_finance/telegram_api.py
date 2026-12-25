@@ -40,9 +40,24 @@ MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 DUPLICATE_OPERATION_TEXT = "Эта операция уже обработана."
 DUPLICATE_RECEIPT_TEXT = "Этот чек уже зарегистрирован."
 POSSIBLE_DUPLICATE_TEXT = (
-    "\n⚠️ Возможный дубль. За последние 24 часа уже была запись "
-    "с такой же суммой и продавцом. Этот чек сохранён."
+    "\nЗа сутки уже встречались такой продавец и сумма. Проверьте, разные ли это покупки."
 )
+LIMIT_TEXT = "Исчерпан лимит расходов ключа OpenAI. Проверьте лимит в настройках API."
+OUTAGE_TEXT = "Сервис распознавания временно недоступен."
+
+
+def service_error(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
+        try:
+            code = error.response.json()["error"]["code"]
+        except (ValueError, KeyError, TypeError):
+            code = None
+        if code in {"api_key_spend_limit_exceeded", "insufficient_quota", "billing_hard_limit_reached"}:
+            return LIMIT_TEXT
+        return "Сервис временно ограничил число запросов. Попробуйте позже."
+    return OUTAGE_TEXT
+
+
 RUSSIAN_MONTHS = (
     (1, ("январь", "января", "январе")),
     (2, ("февраль", "февраля", "феврале")),
@@ -608,8 +623,10 @@ class TelegramBot:
     def owner_target_name(self, target: str) -> str:
         if target == "all":
             return "Все водители"
+        if self.is_owner(int(target)):
+            return "Владелец"
         user = self.ledger.get_user(int(target))
-        return user.display_name if user else f"ID {target}"
+        return user.display_name if user else "Отправитель не определён"
 
     async def send_owner_panel(self, chat_id: int) -> None:
         await self.send_message(
@@ -1090,8 +1107,10 @@ class TelegramBot:
 
     async def explain_receipt_status(self, chat_id: int, expense: Expense) -> None:
         sender = self.ledger.get_user(expense.telegram_user_id)
-        sender_name = sender.display_name if sender else str(expense.telegram_user_id)
-        if expense.status == "rejected":
+        sender_name = self.owner_target_name(str(expense.telegram_user_id))
+        if expense.status == "awaiting_ocr":
+            text = f"Чек №{expense.id} от {sender_name} ждёт распознавания. Расход не учтён."
+        elif expense.status == "rejected":
             reason = expense.rejection_reason or "документ не удалось распознать"
             text = (
                 f"Чек №{expense.id} от {sender_name} отклонён. "
@@ -1130,6 +1149,15 @@ class TelegramBot:
         *,
         receipt_id: int | None = None,
     ) -> None:
+        if receipt_id and re.search(r"кто (?:прислал|отправил|отправитель)|чей чек", question, re.I):
+            expense = self.ledger.get_expense(receipt_id)
+            if not expense:
+                await self.send_message(chat_id, "Чек не найден.")
+                return
+            name = self.owner_target_name(str(expense.telegram_user_id))
+            await self.send_message(chat_id, f"Чек №{receipt_id}. {name}" if name == "Отправитель не определён"
+                                    else f"Чек №{receipt_id}. Отправитель — {name}.")
+            return
         if receipt_id is not None and self.asks_about_receipt_problem(question):
             expense = self.ledger.get_expense(receipt_id)
             if not expense:
@@ -1178,11 +1206,11 @@ class TelegramBot:
                 api_key=self.settings.openai_api_key,
                 model=self.settings.openai_model,
             )
-        except Exception:
+        except Exception as error:
             LOGGER.exception("Owner finance question failed")
             await self.send_message(
                 chat_id,
-                "Не удалось обработать вопрос. Попробуйте сформулировать его ещё раз.",
+                service_error(error) + " Вопрос не обработан. Формулировку менять не нужно.",
             )
             return
         chunks = [answer[start : start + 4000] for start in range(0, len(answer), 4000)]
@@ -1201,7 +1229,7 @@ class TelegramBot:
             await self.send_message(chat_id, f"Чек №{expense_id} не найден.")
             return
         sender = self.ledger.get_user(expense.telegram_user_id)
-        sender_name = sender.display_name if sender else str(expense.telegram_user_id)
+        sender_name = self.owner_target_name(str(expense.telegram_user_id))
         await self.send_message(
             expense.telegram_user_id,
             f"Владелец задаёт вопрос по чеку №{expense.id}:\n\n{question}\n\n"
@@ -1734,10 +1762,8 @@ class TelegramBot:
             needs_payment = vehicle == "Mercedes" and not payment_method
             if needs_beneficiary and driver and driver.role == "assistant":
                 rejection_reasons.append("не выбран раздел расхода")
-            if not receipt.is_receipt:
-                rejection_reasons.append("на фотографии не найден чек или документ об оплате")
-            elif amount is None:
-                rejection_reasons.append("не удалось прочитать итоговую сумму")
+            if not receipt.unavailable and (issue := receipt.issue()):
+                rejection_reasons.append(issue)
             if driver and driver.role == "assistant" and not note:
                 rejection_reasons.append("не добавлено короткое описание расхода")
             accepted = (
@@ -1754,6 +1780,10 @@ class TelegramBot:
                 and not rejection_reasons
                 else "rejected"
             )
+            if receipt.unavailable:
+                status = "awaiting_ocr"
+                accepted = False
+                rejection_reasons = [receipt.unavailable]
             result = self.ledger.add_photo_receipt(
                 **photo_identity,
                 photo_sha256=photo_sha256,
@@ -1769,6 +1799,7 @@ class TelegramBot:
                 status=status,
                 items=receipt.items,
                 pending_settings=pending_settings,
+                reference_digest=receipt.reference_digest(),
             )
             expense_id = result.expense_id
         finally:
@@ -1777,6 +1808,16 @@ class TelegramBot:
 
         if expense_id is None:
             await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
+            return
+        if status == "awaiting_ocr":
+            info = f"⏳ Фото №{expense_id} сохранено. Расход не учтён."
+            if not self.is_owner(user_id):
+                await self.send_message(chat_id, info + " Сервис недоступен. Переснимать не нужно.")
+            if owner_id := self.owner_id():
+                name = self.owner_target_name(str(user_id))
+                await self.send_photo(owner_id, str(photo["file_id"]),
+                                      f"{info}\n{name} · {beneficiary_label}\n{receipt.unavailable}\n"
+                                      f"Проверить фото без списания — /check {expense_id}")
             return
         warning = POSSIBLE_DUPLICATE_TEXT if result.possible_duplicate else ""
         if advance and accepted:
@@ -1826,7 +1867,7 @@ class TelegramBot:
             )
             await self.send_message(
                 chat_id,
-                driver_text + warning,
+                driver_text + (f" Сумма {format_rubles(amount)}." if accepted else "") + warning,
                 self.vehicle_keyboard(expense_id)
                 if status == "pending" and needs_vehicle
                 else self.payment_method_keyboard(expense_id)
@@ -1837,13 +1878,13 @@ class TelegramBot:
             )
             owner_id = self.owner_id()
             if owner_id:
-                driver_name = driver.display_name if driver else str(user_id)
+                driver_name = driver.display_name if driver else "Отправитель не определён"
                 self.ledger.set_setting("last_owner_receipt_id", str(expense_id))
                 await self.send_photo(
                     owner_id,
                     str(photo["file_id"]),
                     f"{status_text}. Новый чек №{expense_id}.{reason_text}\n"
-                    f"Отправитель: {driver_name}\n"
+                    f"{driver_name if driver_name == 'Отправитель не определён' else 'Отправитель: ' + driver_name}\n"
                     f"{allocation_text}\n{recognition_note}{warning}",
                     self.receipt_actions_keyboard(expense_id),
                 )
@@ -1862,14 +1903,13 @@ class TelegramBot:
                 receipt = ReceiptData(True, local.amount, local.merchant, local.category)
             if receipt.amount is not None:
                 kopecks(receipt.amount)
-        except Exception:
+        except Exception as error:
             if self.settings.openai_api_key:
                 LOGGER.exception("Receipt recognition failed")
-                note = "Фото сохранено, но распознать чек не удалось."
-            else:
-                LOGGER.exception("Local receipt recognition failed")
-                note = "Фото сохранено, но локально распознать чек не удалось."
-            return ReceiptData(True, None, None, None), note
+                reason = service_error(error)
+                return ReceiptData(False, None, None, None, unavailable=reason), reason
+            LOGGER.exception("Local receipt recognition failed")
+            return ReceiptData(False, None, None, None), "Не удалось прочитать документ."
 
         if not receipt.is_receipt:
             return receipt, "На фотографии не найден чек или документ об оплате."
@@ -2088,7 +2128,7 @@ class TelegramBot:
                 await self.send_message(
                     owner_id,
                     f"Чек №{expense_id} распределён: Автотранспорт · {vehicle}.\n"
-                    f"Отправитель: {sender.display_name if sender else user_id}.",
+                    f"Отправитель: {self.owner_target_name(str(user_id))}.",
                     self.owner_home_keyboard(),
                 )
             return
@@ -2147,7 +2187,7 @@ class TelegramBot:
                 await self.send_message(
                     owner_id,
                     f"Чек №{expense_id}: Mercedes · {label}.\n"
-                    f"Отправитель: {sender.display_name if sender else user_id}.{extra}",
+                    f"Отправитель: {self.owner_target_name(str(user_id))}.{extra}",
                     self.owner_home_keyboard(),
                 )
             return
@@ -2330,7 +2370,7 @@ class TelegramBot:
             await self.send_message(
                 owner_id,
                 f"Чек №{expense_id_raw} распределён: {beneficiary}.\n"
-                f"Отправитель: {sender.display_name if sender else user_id}.",
+                f"Отправитель: {self.owner_target_name(str(user_id))}.",
                 self.owner_home_keyboard(),
             )
 
@@ -2374,6 +2414,20 @@ class TelegramBot:
                 receipt_id=self.referenced_receipt_id(message),
                 is_instruction=self.owner_text_is_instruction(text),
             )
+        if self.is_owner(user_id) and (match := re.fullmatch(r"/check\s+(\d+)", text.strip())):
+            expense = self.ledger.get_expense(int(match[1]))
+            if not expense or not expense.receipt_path or not Path(expense.receipt_path).is_file():
+                await self.send_message(chat_id, "Фото не найдено.")
+                return
+            receipt, summary = await self._recognize_photo_receipt(Path(expense.receipt_path))
+            problem = receipt.unavailable or receipt.issue()
+            lines = [f"Проверка №{expense.id}. Учёт не изменён.", problem or summary]
+            if not problem:
+                lines += [f"• {i.name} — {format_rubles(i.total)}" for i in receipt.items]
+            result = "\n".join(lines)
+            for start in range(0, len(result), 3900):
+                await self.send_message(chat_id, result[start:start+3900])
+            return
         pending_sender_answer = self.ledger.get_setting(
             f"pending_sender_answer:{user_id}"
         )

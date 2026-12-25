@@ -93,6 +93,13 @@ class _KopeckSum:
         return str(self.total)
 
 
+def sender_label(name: str | None) -> str:
+    name = (name or "").strip()
+    if not any(c.isalpha() for c in name) or name.casefold() in {"водитель", "unknown", "неизвестно"}:
+        return "Отправитель не определён"
+    return name
+
+
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
@@ -171,6 +178,12 @@ class Ledger:
                     total_kopecks INTEGER,
                     FOREIGN KEY(expense_id) REFERENCES expenses(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS receipt_references (
+                    expense_id INTEGER PRIMARY KEY REFERENCES expenses(id),
+                    digest TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS receipt_reference_lookup ON receipt_references(digest);
 
                 CREATE TABLE IF NOT EXISTS rejected_photo_messages (
                     chat_id INTEGER NOT NULL,
@@ -311,7 +324,7 @@ class Ledger:
                 """
                 SELECT id, receipt_path FROM expenses
                 WHERE receipt_path IS NOT NULL AND receipt_path != ''
-                  AND (status != 'rejected' OR rejection_reason IS NULL)
+                  AND status != 'awaiting_ocr' AND (status != 'rejected' OR rejection_reason IS NULL)
                   AND id NOT IN (SELECT expense_id FROM receipt_photo_keys)
                 ORDER BY CASE status WHEN 'confirmed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
                          id
@@ -391,7 +404,7 @@ class Ledger:
         return BotUser(
             telegram_user_id=int(row["telegram_user_id"]),
             role=str(row["role"]),
-            display_name=str(row["display_name"]),
+            display_name=sender_label(row["display_name"]),
             beneficiary=str(row["beneficiary"]) if row["beneficiary"] else None,
             active=bool(row["active"]),
         )
@@ -408,7 +421,7 @@ class Ledger:
             BotUser(
                 telegram_user_id=int(row["telegram_user_id"]),
                 role=str(row["role"]),
-                display_name=str(row["display_name"]),
+                display_name=sender_label(row["display_name"]),
                 beneficiary=str(row["beneficiary"]) if row["beneficiary"] else None,
                 active=bool(row["active"]),
             )
@@ -755,20 +768,27 @@ class Ledger:
         amount_kopecks: int | None,
         merchant: str | None,
         created_at: str,
+        note: str | None,
+        vehicle: str | None,
     ) -> bool:
         normalized_merchant = self._normalize_merchant(merchant or "")
         if amount_kopecks is None or not normalized_merchant:
             return False
         matches = connection.execute(
             """
-            SELECT merchant FROM expenses
+            SELECT merchant, note, vehicle FROM expenses
             WHERE amount_kopecks = ? AND merchant IS NOT NULL AND status != 'rejected'
               AND julianday(created_at) BETWEEN julianday(?) - 1 AND julianday(?)
             """,
             (amount_kopecks, created_at, created_at),
         )
         return any(
-            self._normalize_merchant(row["merchant"]) == normalized_merchant for row in matches
+            self._normalize_merchant(row["merchant"]) == normalized_merchant
+            and not (vehicle and row["vehicle"] and vehicle != row["vehicle"])
+            and not (self._normalize_merchant(note or "").startswith("транспондер ")
+                     and self._normalize_merchant(row["note"] or "").startswith("транспондер ")
+                     and self._normalize_merchant(note) != self._normalize_merchant(row["note"]))
+            for row in matches
         )
 
     def add_photo_receipt(
@@ -791,6 +811,7 @@ class Ledger:
         status: str,
         items: tuple[object, ...],
         pending_settings: dict[str, str | None],
+        reference_digest: str | None = None,
     ) -> PhotoReceiptResult:
         amount_kopecks = kopecks(amount) if amount is not None else None
         with self.connect() as connection:
@@ -807,8 +828,14 @@ class Ledger:
                 return PhotoReceiptResult(None)
 
             created_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            if reference_digest and status in {"pending", "confirmed"} and connection.execute(
+                """SELECT 1 FROM receipt_references r JOIN expenses e ON e.id=r.expense_id
+                   WHERE r.digest=? AND e.amount_kopecks=? AND e.status IN ('confirmed','pending')""",
+                (reference_digest, amount_kopecks),
+            ).fetchone():
+                return PhotoReceiptResult(None)
             possible_duplicate = self._has_similar_expense(
-                connection, amount_kopecks, merchant, created_at
+                connection, amount_kopecks, merchant, created_at, note, vehicle
             )
             expense_id = self._insert_expense(
                 connection,
@@ -826,7 +853,7 @@ class Ledger:
                 status=status,
                 created_at=created_at,
             )
-            if status == "rejected":
+            if status in {"rejected", "awaiting_ocr"}:
                 connection.execute(
                     "INSERT INTO rejected_photo_messages VALUES (?, ?, ?)",
                     (chat_id, message_id, expense_id),
@@ -842,6 +869,9 @@ class Ledger:
                 (expense_id, chat_id, message_id, file_unique_id, photo_sha256),
             )
             self._insert_receipt_items(connection, expense_id, items)
+            if reference_digest:
+                connection.execute("INSERT INTO receipt_references VALUES (?,?)",
+                                   (expense_id, reference_digest))
             connection.executemany(
                 "DELETE FROM settings WHERE key = ? AND value = ?",
                 pending_settings.items(),
@@ -1268,7 +1298,7 @@ class Ledger:
                         "receipt_id": expense.id,
                         "created_at": expense.created_at,
                         "sender_telegram_id": expense.telegram_user_id,
-                        "sender": row["sender_name"],
+                        "sender": sender_label(row["sender_name"]),
                         "beneficiary": expense.beneficiary,
                         "gross_amount": str(expense.amount) if expense.amount is not None else None,
                         "refunded": str(expense.refunded),
@@ -1314,7 +1344,7 @@ class Ledger:
                 )
                 summary = self._expense_summary_record(
                     {
-                        **dict(row), "record_type": "expense",
+                        **dict(row), "record_type": "expense", "sender": sender_label(row["sender"]),
                         "amount": Decimal(row["net"]) / 100,
                         "gross_amount": Decimal(row["amount_kopecks"]) / 100,
                         "refunded": Decimal(row["refunded_kopecks"]) / 100,
@@ -1334,7 +1364,7 @@ class Ledger:
                     user_id = assistant["telegram_user_id"]
                     result.append({
                         "record_type": "assistant_balance",
-                        "sender": assistant["display_name"],
+                        "sender": sender_label(assistant["display_name"]),
                         "sender_telegram_id": user_id,
                         "current": str(self._balance_at(connection, user_id)),
                         "opening": str(self._balance_at(
@@ -1379,7 +1409,7 @@ class Ledger:
                         {
                             "record_type": "cash_movement_summary",
                             "sender_telegram_id": row["telegram_user_id"],
-                            "sender": row["display_name"],
+                            "sender": sender_label(row["display_name"]),
                             "kind": row["kind"],
                             "total": str(Decimal(row["total"]) / 100),
                             "count": row["count"],
@@ -1392,7 +1422,7 @@ class Ledger:
                         "movement_id": int(row["id"]),
                         "created_at": str(row["created_at"]),
                         "sender_telegram_id": int(row["telegram_user_id"]),
-                        "sender": row["sender_name"],
+                        "sender": sender_label(row["sender_name"]),
                         "kind": str(row["kind"]),
                         "amount": str(Decimal(int(row["amount_kopecks"])) / 100),
                         "reference_expense_id": row["reference_expense_id"],

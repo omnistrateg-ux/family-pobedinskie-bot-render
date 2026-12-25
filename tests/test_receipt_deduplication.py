@@ -21,7 +21,7 @@ from family_finance.telegram_api import TelegramBot
 
 
 AMOUNT = Decimal("125.50")
-ITEM = ReceiptItem("Покупка", Decimal("1"), AMOUNT, AMOUNT)
+ITEM = ReceiptItem("Хлеб", Decimal("1"), AMOUNT, AMOUNT)
 DUPLICATE = "Этот чек уже зарегистрирован."
 PERIOD = {"start_iso": "2000-01-01", "end_iso": "2100-01-01"}
 
@@ -65,7 +65,7 @@ def photo_bot(tmp_path):
         bot.send_message = AsyncMock()
         bot.send_photo = AsyncMock()
         bot._recognize_photo_receipt = AsyncMock(
-            return_value=(ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,)), "")
+            return_value=(ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,), True, "2026-12-25"), "")
         )
         return bot
 
@@ -191,8 +191,8 @@ def test_distinct_photos_with_same_message_id_in_different_chats_warn_and_are_co
     asyncio.run(bot.handle_photo(photo_message(11, 50, "second", "private-id", caption="Марик")))
 
     assert row_counts(bot.ledger) == (2, 2, 2)
-    assert "Возможный дубль" in bot.send_message.await_args.args[1]
-    assert "Возможный дубль" in bot.send_photo.await_args.args[2]
+    assert "За сутки уже встречались" in bot.send_message.await_args.args[1]
+    assert "За сутки уже встречались" in bot.send_photo.await_args.args[2]
     expenses, total, count = bot.ledger.report(**PERIOD)
     assert total == AMOUNT * 2
     assert count == 2
@@ -212,7 +212,7 @@ def test_parallel_handlers_keep_losing_senders_selection_and_only_one_photo(phot
 
         async def recognize(path):
             await ready.wait()
-            return ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,)), ""
+            return ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,), True, "2026-12-25"), ""
 
         bot._recognize_photo_receipt.side_effect = recognize
         await asyncio.gather(
@@ -490,7 +490,7 @@ def test_corrected_caption_after_rejection_and_restart(photo_bot):
     asyncio.run(bot.handle_photo(first))
     assert bot.send_message.await_args.args == (11, DUPLICATE)
     asyncio.run(bot.handle_photo(photo_message(11, 2, "second", "id", caption="Обед")))
-    assert "Возможный дубль" not in bot.send_message.await_args.args[1]
+    assert "За сутки уже встречались" not in bot.send_message.await_args.args[1]
     assert ledger.get_expense(2).beneficiary == "Офис"
     assert ledger.get_setting("pending_beneficiary:11") is None
     asyncio.run(bot.handle_photo(photo_message(22, 3, "second", "new-id")))
@@ -670,3 +670,56 @@ def test_rejected_advance_does_not_confirm_a_payment(photo_bot):
     assert "Аванс за" not in bot.send_message.await_args.args[1]
     assert "Аванс за" not in bot.send_photo.await_args.args[2]
     assert bot.ledger.assistant_summary(11, **PERIOD)["advances"] == 0
+
+
+def test_transponders_and_exact_replay(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    register(ledger, note="Транспондер Денис")
+    second = register(ledger, message_id=53, photo_sha256="b"*64,
+                      file_unique_id="next", note="Транспондер Андрей")
+    assert second.expense_id and not second.possible_duplicate
+    assert register(ledger, note="Транспондер Андрей").expense_id is None
+    same = register(ledger, message_id=54, photo_sha256="c"*64,
+                    file_unique_id="third", note="Транспондер Андрей")
+    assert same.possible_duplicate
+
+
+@pytest.mark.parametrize("full,items", [
+    (False, (ITEM,)), (True, ()), (True, (ReceiptItem("Оплата", None, None, AMOUNT),)),
+    (True, (ReceiptItem("Хлеб", None, None, Decimal("10")),)),
+])
+def test_bad_documents_never_spend(photo_bot, full, items):
+    bot = photo_bot({"doc": b"receipt"})
+    bot._recognize_photo_receipt.return_value = (
+        ReceiptData(True, AMOUNT, "Тест", "дом", items, full, "2026-12-25"), "")
+    asyncio.run(bot.handle_photo(photo_message(11, 52, "doc", "id")))
+    assert bot.ledger.get_expense(1).status == "rejected"
+    assert bot.ledger.report(**PERIOD)[2] == 0
+
+
+def test_outage_and_missing_sender(photo_bot):
+    from family_finance.telegram_api import service_error, LIMIT_TEXT
+    response = httpx.Response(429, json={"error": {"code": "api_key_spend_limit_exceeded"}})
+    err = httpx.HTTPStatusError("limit", request=httpx.Request("GET", "https://example.org"), response=response)
+    assert service_error(err) == LIMIT_TEXT
+    bot = photo_bot({"doc": b"receipt"})
+    bot.ledger.upsert_user(telegram_user_id=11, role="driver", display_name="………", beneficiary=None)
+    bot._recognize_photo_receipt.return_value = (ReceiptData(False,None,None,None,unavailable=LIMIT_TEXT), "")
+    asyncio.run(bot.handle_photo(photo_message(11, 52, "doc", "id")))
+    assert bot.ledger.get_expense(1).status == "awaiting_ocr"
+    assert bot.ledger.report(**PERIOD)[2] == 0
+    assert "Отправитель не определён" in bot.send_photo.await_args.args[2]
+    assert "Переснимать не нужно" in bot.send_message.await_args.args[1]
+    assert register(bot.ledger, message_id=53, photo_sha256=sha256(b"receipt").hexdigest(),
+                    file_unique_id="id").expense_id
+
+
+def test_new_photo_same_fiscal_document_once(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    data = ReceiptData(True, AMOUNT, "Тест", "дом", (ITEM,), True, "2026-12-25",
+                       reference="FN:1234567890123456:123:56789")
+    ref = data.reference_digest()
+    assert ref and register(ledger, reference_digest=ref).expense_id
+    assert register(ledger, reference_digest=ref, message_id=53, photo_sha256="b"*64,
+                    file_unique_id="photo2", note="Другая подпись").expense_id is None
+    assert ledger.report(**PERIOD)[2] == 1
