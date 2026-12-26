@@ -185,6 +185,16 @@ class Ledger:
                 );
                 CREATE INDEX IF NOT EXISTS receipt_reference_lookup ON receipt_references(digest);
 
+                CREATE TABLE IF NOT EXISTS receipt_reviews (
+                    expense_id INTEGER PRIMARY KEY REFERENCES expenses(id),
+                    photo_sha256 TEXT,
+                    file_unique_id TEXT,
+                    original_reason TEXT,
+                    owner_id INTEGER,
+                    decision TEXT,
+                    reviewed_at TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS rejected_photo_messages (
                     chat_id INTEGER NOT NULL,
                     message_id INTEGER NOT NULL,
@@ -858,6 +868,16 @@ class Ledger:
                     "INSERT INTO rejected_photo_messages VALUES (?, ?, ?)",
                     (chat_id, message_id, expense_id),
                 )
+                if status == "rejected":
+                    connection.execute(
+                        """INSERT INTO receipt_reviews
+                           (expense_id, photo_sha256, file_unique_id, original_reason)
+                           VALUES (?, ?, ?, ?)""",
+                        (expense_id, photo_sha256, file_unique_id, rejection_reason),
+                    )
+                    if reference_digest:
+                        connection.execute("INSERT INTO receipt_references VALUES (?, ?)",
+                                           (expense_id, reference_digest))
                 self._insert_receipt_items(connection, expense_id, items)
                 return PhotoReceiptResult(expense_id)
             connection.execute(
@@ -877,6 +897,86 @@ class Ledger:
                 pending_settings.items(),
             )
             return PhotoReceiptResult(expense_id, possible_duplicate)
+
+    def review_receipt(
+        self, expense_id: int, owner_id: int, *, accept: bool,
+        amount: Decimal | None = None, allow_similar: bool = False,
+    ) -> tuple[str, int | None]:
+        """Resolve the original row and reserve its image in the same transaction."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT e.*, r.photo_sha256, r.file_unique_id, ref.digest
+                   FROM expenses e LEFT JOIN receipt_reviews r ON r.expense_id=e.id
+                   LEFT JOIN receipt_references ref ON ref.expense_id=e.id WHERE e.id=?""",
+                (expense_id,),
+            ).fetchone()
+            if not row:
+                return "missing", None
+            if row["status"] != "rejected":
+                return "already" if row["status"] == "confirmed" else "unavailable", None
+            if accept:
+                value = row["amount_kopecks"]
+                if not value:
+                    if amount is None:
+                        return "amount", None
+                    value = kopecks(amount)
+                elif amount is not None and value != kopecks(amount):
+                    return "mismatch", None
+                digest = row["photo_sha256"]
+                if not digest and row["receipt_path"]:
+                    # Rejections before this release only retained the file on disk.
+                    try:
+                        with Path(row["receipt_path"]).open("rb") as photo:
+                            digest = hashlib.file_digest(photo, "sha256").hexdigest()
+                    except OSError:
+                        pass
+                duplicate = db.execute(
+                    """SELECT e.id FROM expenses e
+                       LEFT JOIN receipt_photo_keys k ON k.expense_id=e.id
+                       LEFT JOIN receipt_references ref ON ref.expense_id=e.id
+                       WHERE e.id != ? AND (k.photo_sha256=? OR k.file_unique_id=?
+                         OR (ref.digest=? AND e.status IN ('confirmed','pending'))
+                         OR (e.receipt_group=? AND e.status IN ('confirmed','pending')))
+                       LIMIT 1""",
+                    (expense_id, digest, row["file_unique_id"], row["digest"], row["receipt_group"]),
+                ).fetchone()
+                if duplicate:
+                    return "duplicate", duplicate["id"]
+                if not allow_similar:
+                    similar = db.execute(
+                        """SELECT id FROM expenses WHERE status IN ('confirmed','pending')
+                           AND telegram_user_id=? AND amount_kopecks=?
+                           AND abs(julianday(created_at)-julianday(?)) <= 1 LIMIT 1""",
+                        (row["telegram_user_id"], value, row["created_at"]),
+                    ).fetchone()
+                    if similar:
+                        return "similar", similar["id"]
+                if digest:
+                    db.execute(
+                        """INSERT INTO receipt_photo_keys(expense_id, photo_sha256, file_unique_id)
+                           VALUES (?, ?, ?) ON CONFLICT(expense_id) DO NOTHING""",
+                        (expense_id, digest, row["file_unique_id"]),
+                    )
+                db.execute(
+                    """UPDATE expenses SET status='confirmed', rejection_reason=NULL,
+                       amount_kopecks=? WHERE id=? AND status='rejected'""",
+                    (value, expense_id),
+                )
+            else:
+                db.execute(
+                    """UPDATE expenses SET rejection_reason=COALESCE(rejection_reason,
+                       'отклонён владельцем') WHERE id=?""", (expense_id,),
+                )
+            decision = "accepted" if accept else "kept"
+            db.execute(
+                """INSERT INTO receipt_reviews(expense_id, original_reason, owner_id, decision, reviewed_at)
+                   VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(expense_id) DO UPDATE SET owner_id=excluded.owner_id,
+                   decision=excluded.decision, reviewed_at=excluded.reviewed_at""",
+                (expense_id, row["rejection_reason"], owner_id, decision),
+            )
+            return decision, None
 
     @staticmethod
     def _import_key_exists(

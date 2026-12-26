@@ -794,3 +794,85 @@ def test_bank_amount_validation(changes, expected):
     else:
         assert not receipt.issue()
         assert receipt.amount == Decimal(expected)
+
+
+def review_click(bot, data, user=1, chat=1):
+    asyncio.run(bot.handle_update({"callback_query": {
+        "id": "test", "from": {"id": user}, "data": data,
+        "message": {"chat": {"id": chat}, "message_id": 78},
+    }}))
+
+
+def test_review_controls_and_access(photo_bot):
+    bot = photo_bot({"demo": b"demo"})
+    bot._recognize_photo_receipt.return_value = (
+        ReceiptData(True, AMOUNT, "Shop", "other"), "summary"
+    )
+    asyncio.run(bot.handle_photo(photo_message(11, 5, "demo", "file")))
+    rows = bot.send_photo.await_args.args[3]["inline_keyboard"]
+    assert [row[0]["callback_data"] for row in rows[:2]] == ["owner:accept:1", "owner:keep:1"]
+    assert "owner:accept" not in str(bot.send_message.await_args_list)
+    bot.api = AsyncMock()
+    review_click(bot, "owner:accept:1", user=11)
+    review_click(bot, "owner:accept:1", chat=-123)
+    assert bot.ledger.get_expense(1).status == "rejected"
+    reason = bot.ledger.get_expense(1).rejection_reason
+    review_click(bot, "owner:keep:1")
+    assert bot.ledger.get_expense(1).rejection_reason == reason
+    assert bot.ledger.report(**PERIOD)[1] == 0
+    bot.send_local_photo = AsyncMock()
+    asyncio.run(bot.send_owner_receipt(1, 1))
+    assert bot.send_message.await_args.args[2]["inline_keyboard"] == rows
+    review_click(bot, "owner:accept:1")
+    review_click(bot, "owner:accept:1")
+    review_click(bot, "owner:keep:1")
+    ledger = Ledger(bot.ledger.path)
+    assert ledger.get_expense(1).status == "confirmed"
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+    assert ledger.has_photo_receipt(chat_id=11, message_id=9, telegram_user_id=11,
+                                    file_unique_id="file")
+    with ledger.connect() as db:
+        assert tuple(db.execute("SELECT owner_id, decision, original_reason FROM receipt_reviews").fetchone()) == (1, "accepted", reason)
+
+
+def test_review_legacy_and_competing_approvals(photo_bot, tmp_path):
+    ledger = photo_bot({}).ledger
+    path = tmp_path / "old.jpg"
+    path.write_bytes(b"original")
+    for _ in range(2):
+        ledger.add_expense(telegram_user_id=11, beneficiary="Вика", amount=AMOUNT,
+                           receipt_path=str(path), status="rejected", rejection_reason="test")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda i: ledger.review_receipt(i, 1, accept=True)[0], [1, 2]))
+    assert sorted(results) == ["accepted", "duplicate"]
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)
+    assert register(ledger, photo_sha256=sha256(b"original").hexdigest()).expense_id is None
+
+
+def test_review_missing_amount_and_similar_payment(photo_bot):
+    bot = photo_bot({})
+    bot.api = AsyncMock()
+    register(bot.ledger)
+    bot.ledger.add_expense(telegram_user_id=11, beneficiary="Вика", amount=None,
+                           status="rejected", rejection_reason="нет суммы")
+    review_click(bot, "owner:accept:2")
+    assert "/accept 2" in bot.send_message.await_args.args[1]
+    asyncio.run(bot.handle_update({"message": {
+        "chat": {"id": 1}, "from": {"id": 1}, "message_id": 9, "text": "/accept 2 125,50",
+    }}))
+    def yes():
+        return bot.send_message.await_args.args[2]["inline_keyboard"][0][0]["callback_data"]
+    assert yes() == "owner:accept:2:12550"
+    review_click(bot, yes())
+    assert bot.ledger.get_expense(2).status == "rejected"
+    assert yes() == "owner:separate:2:12550"
+    review_click(bot, yes())
+    assert bot.ledger.report(**PERIOD)[1:] == (2 * AMOUNT, 2)
+
+
+def test_review_after_corrected_resubmission(photo_bot):
+    ledger = photo_bot({}).ledger
+    register(ledger, status="rejected", rejection_reason="test", reference_digest="reference")
+    register(ledger, message_id=53, file_unique_id="new", photo_sha256="new", reference_digest="reference")
+    assert ledger.review_receipt(1, 1, accept=True) == ("duplicate", 2)
+    assert ledger.report(**PERIOD)[1:] == (AMOUNT, 1)

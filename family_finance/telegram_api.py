@@ -462,23 +462,18 @@ class TelegramBot:
             )
 
     @staticmethod
-    def receipt_actions_keyboard(expense_id: int) -> dict[str, Any]:
-        return {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "💬 Расшифровать или спросить ИИ",
-                        "callback_data": f"owner:ask_receipt:{expense_id}",
-                    }
-                ],
-                [
-                    {
-                        "text": "❓ Спросить отправителя",
-                        "callback_data": f"owner:ask_sender:{expense_id}",
-                    }
-                ],
-            ]
-        }
+    def receipt_actions_keyboard(expense_id: int, *, rejected: bool = False) -> dict[str, Any]:
+        rows = []
+        if rejected:
+            rows.extend([
+                [{"text": "✅ Принять чек вручную", "callback_data": f"owner:accept:{expense_id}"}],
+                [{"text": "❌ Оставить отклонённым", "callback_data": f"owner:keep:{expense_id}"}],
+            ])
+        rows.extend([
+            [{"text": "💬 Расшифровать или спросить ИИ", "callback_data": f"owner:ask_receipt:{expense_id}"}],
+            [{"text": "❓ Спросить отправителя", "callback_data": f"owner:ask_sender:{expense_id}"}],
+        ])
+        return {"inline_keyboard": rows}
 
     async def send_local_photo(self, chat_id: int, path: Path, caption: str) -> None:
         pdf = path.suffix.lower() == ".pdf"
@@ -924,7 +919,7 @@ class TelegramBot:
         await self.send_message(
             chat_id,
             f"Что сделать с чеком №{expense.id}?",
-            self.receipt_actions_keyboard(expense.id),
+            self.receipt_actions_keyboard(expense.id, rejected=expense.status == "rejected"),
         )
 
     async def send_company_mercedes_report(self, chat_id: int) -> None:
@@ -1204,7 +1199,11 @@ class TelegramBot:
                 or re.fullmatch(r"\s*(?:чек\s*)?(?:№|номер)?\s*\d+[.?! ]*", question, re.I)
                 or not self.settings.openai_api_key
             ):
-                await self.send_message(chat_id, self.receipt_summary(expense), self.owner_home_keyboard())
+                keyboard = (
+                    self.receipt_actions_keyboard(expense.id, rejected=True)
+                    if expense.status == "rejected" else self.owner_home_keyboard()
+                )
+                await self.send_message(chat_id, self.receipt_summary(expense), keyboard)
                 return
             if re.search(r"кто (?:прислал|отправил|отправитель)|чей чек", question, re.I):
                 name = self.owner_target_name(str(expense.telegram_user_id))
@@ -1304,10 +1303,63 @@ class TelegramBot:
             f"Вопрос по чеку №{expense.id} отправлен: {sender_name}.",
         )
 
+    async def review_owner_receipt(
+        self, chat_id: int, expense_id: int, action: str,
+        amount: Decimal | None = None, message_id: int | None = None,
+    ) -> None:
+        if not self.is_owner(chat_id):
+            return
+        result, other = self.ledger.review_receipt(
+            expense_id, chat_id, accept=action != "keep", amount=amount,
+            allow_similar=action == "separate",
+        )
+        label = f"Чек №{expense_id}"
+        if result == "similar":
+            suffix = f":{kopecks(amount)}" if amount is not None else ""
+            await self.send_message(
+                chat_id,
+                f"{label} пока не принят. У отправителя есть чек №{other} с такой же "
+                "суммой в пределах суток. Это отдельный расход?",
+                {"inline_keyboard": [
+                    [{"text": "Да, это отдельный расход",
+                      "callback_data": f"owner:separate:{expense_id}{suffix}"}],
+                    [{"text": "❌ Оставить отклонённым", "callback_data": f"owner:keep:{expense_id}"}],
+                ]},
+            )
+            return
+        if result == "accepted":
+            expense = self.ledger.get_expense(expense_id)
+            text = f"✅ {label} принят вручную. {format_rubles(expense.amount)} · {expense.beneficiary}."
+        else:
+            text = {
+                "kept": f"❌ {label} оставлен отклонённым. Расход не учтён.",
+                "missing": f"{label} не найден.",
+                "already": f"{label} уже принят. Повторного списания нет.",
+                "unavailable": f"{label} не отклонён. Статус не изменён.",
+                "duplicate": f"{label} не принят. Этот документ уже зарегистрирован под №{other}.",
+                "amount": f"{label} без суммы. Укажите полную сумму в рублях после команды "
+                          f"/accept {expense_id} и подтвердите её кнопкой.",
+                "mismatch": f"{label} уже содержит другую сумму. Откройте чек заново.",
+            }[result]
+        await self.send_message(chat_id, text)
+        if message_id and result in {"accepted", "kept", "already"}:
+            try:
+                await self.api("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id,
+                               reply_markup=self.receipt_actions_keyboard(expense_id))
+            except (httpx.HTTPError, RuntimeError):
+                LOGGER.warning("Could not refresh receipt buttons for %s", expense_id)
+
     async def handle_owner_callback(self, callback: dict[str, Any]) -> None:
         data = str(callback.get("data", ""))
         chat_id = int(callback.get("message", {}).get("chat", {}).get("id", self.owner_id()))
         await self.api("answerCallbackQuery", callback_query_id=callback["id"])
+        if match := re.fullmatch(r"owner:(accept|keep|separate):([0-9]{1,18})(?::([0-9]{1,19}))?", data):
+            if self.is_owner(int(callback["from"]["id"])) and self.is_owner(chat_id):
+                amount = Decimal(match[3]) / 100 if match[3] else None
+                await self.review_owner_receipt(
+                    chat_id, int(match[2]), match[1], amount, callback["message"].get("message_id")
+                )
+            return
         self.ledger.clear_owner_input(int(callback["from"]["id"]))
         if match := re.fullmatch(r"owner:browse:([01]):(\d+):(\d+):(\d+)", data):
             await self.send_receipt_page(chat_id, match[1] == "1", int(match[2]), int(match[3]), int(match[4]))
@@ -1930,6 +1982,8 @@ class TelegramBot:
                 if status == "pending" and needs_vehicle
                 else self.payment_method_keyboard(expense_id)
                 if status == "pending" and needs_payment
+                else self.receipt_actions_keyboard(expense_id, rejected=True)
+                if status == "rejected"
                 else self.owner_home_keyboard()
             )
             await self.send_message(
@@ -1966,7 +2020,7 @@ class TelegramBot:
                     f"{status_text}. Новый чек №{expense_id}.{reason_text}\n"
                     f"{driver_name if driver_name == 'Отправитель не определён' else 'Отправитель: ' + driver_name}\n"
                     f"{allocation_text}\n{recognition_note}{warning}",
-                    self.receipt_actions_keyboard(expense_id),
+                    self.receipt_actions_keyboard(expense_id, rejected=status == "rejected"),
                 )
 
     async def _recognize_photo_receipt(self, local_path: Path, *, allow_bank: bool = False) -> tuple[ReceiptData, str]:
@@ -2488,6 +2542,25 @@ class TelegramBot:
             }
         ):
             self.ledger.clear_owner_input(user_id)
+        if self.is_owner(user_id) and self.is_owner(chat_id) and text.startswith("/accept "):
+            parts = text.split(maxsplit=2)
+            amount = self.parse_amount(parts[2]) if len(parts) == 3 else None
+            if not amount or not re.fullmatch(r"[0-9]{1,18}", parts[1]):
+                await self.send_message(chat_id, "Введите /accept, номер чека и сумму в рублях через пробел.")
+                return
+            expense = self.ledger.get_expense(int(parts[1]))
+            if not expense or expense.status != "rejected" or expense.amount:
+                await self.send_message(chat_id, "Сумму можно указать только для отклонённого чека без суммы.")
+                return
+            await self.send_message(
+                chat_id, f"Принять чек №{expense.id} на {format_rubles(amount)}?",
+                {"inline_keyboard": [
+                    [{"text": "✅ Принять чек вручную",
+                      "callback_data": f"owner:accept:{expense.id}:{kopecks(amount)}"}],
+                    [{"text": "❌ Оставить отклонённым", "callback_data": f"owner:keep:{expense.id}"}],
+                ]},
+            )
+            return
         if self.is_owner(user_id) and self.should_remember_owner_text(text):
             self.ledger.add_owner_message(
                 telegram_user_id=user_id,
