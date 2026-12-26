@@ -440,6 +440,12 @@ class TelegramBot:
             payload["reply_markup"] = reply_markup
         await self.api("sendPhoto", **payload)
 
+    async def send_receipt_file(
+        self, chat_id: int, file_id: str, caption: str, reply_markup: dict | None = None
+    ) -> None:
+        await self.api("sendDocument", chat_id=chat_id, document=file_id,
+                       caption=caption[:1024], **({"reply_markup": reply_markup} if reply_markup else {}))
+
     async def send_document_bytes(
         self, chat_id: int, filename: str, content: bytes, caption: str
     ) -> None:
@@ -475,17 +481,20 @@ class TelegramBot:
         }
 
     async def send_local_photo(self, chat_id: int, path: Path, caption: str) -> None:
+        pdf = path.suffix.lower() == ".pdf"
+        method, field = ("sendDocument", "document") if pdf else ("sendPhoto", "photo")
+        mime = "application/pdf" if pdf else "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
         with path.open("rb") as handle:
             response = await self.client.post(
-                f"{self.base_url}/sendPhoto",
+                f"{self.base_url}/{method}",
                 data={"chat_id": str(chat_id), "caption": caption[:1024]},
-                files={"photo": (path.name, handle, "image/jpeg")},
+                files={field: (path.name, handle, mime)},
             )
         response.raise_for_status()
         body = response.json()
         if not body.get("ok"):
             raise RuntimeError(
-                f"Telegram API error in sendPhoto: {body.get('description')}"
+                f"Telegram API error in {method}: {body.get('description')}"
             )
 
     def owner_driver_keyboard(self) -> dict[str, Any]:
@@ -1570,7 +1579,8 @@ class TelegramBot:
             if user and user.role == "assistant":
                 await self.send_message(
                     chat_id,
-                    "Выберите назначение и отправьте чек. Отдельными кнопками "
+                    "Выберите назначение и отправьте чек или банковскую квитанцию (фото, PDF, JPG, PNG) "
+                    "с коротким описанием в подписи. Учитывается полное списание с комиссией. Отдельными кнопками "
                     "фиксируются переводы, деньги из бухгалтерии и возвраты на карту.\n" + ADVANCE_HELP,
                     self.assistant_keyboard(),
                 )
@@ -1708,11 +1718,26 @@ class TelegramBot:
             )
         return {"inline_keyboard": rows}
 
+    def allows_bank_receipts(self, user_id: int) -> bool:
+        user = self.ledger.get_user(user_id)
+        return self.is_owner(user_id) or bool(user and user.active and user.role != "driver")
+
     async def handle_photo(self, message: dict[str, Any]) -> None:
         chat_id = int(message["chat"]["id"])
         user_id = int(message["from"]["id"])
         message_id = int(message["message_id"])
-        photo = message["photo"][-1]
+        allow_bank = self.allows_bank_receipts(user_id)
+        document = message.get("document")
+        suffixes = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png"}
+        if document:
+            if not allow_bank:
+                await self.send_message(chat_id, "Отправьте фото чека с перечнем покупок.")
+                return
+            if document.get("mime_type") not in suffixes or document.get("file_size", 0) > 20_000_000:
+                await self.send_message(chat_id, "Пришлите чек в PDF, JPG или PNG до 20 МБ.")
+                return
+        photo = document or message["photo"][-1]
+        notify_owner = self.send_receipt_file if document else self.send_photo
         photo_identity = {
             "chat_id": chat_id,
             "message_id": message_id,
@@ -1727,9 +1752,14 @@ class TelegramBot:
         if not photo_identity["file_unique_id"]:
             photo_identity["file_unique_id"] = file_info.get("file_unique_id") or None
         telegram_path = str(file_info["file_path"])
-        suffix = Path(telegram_path).suffix or ".jpg"
+        suffix = suffixes[document["mime_type"]] if document else (Path(telegram_path).suffix or ".jpg")
         download = await self.client.get(f"{self.file_url}/{telegram_path}")
         download.raise_for_status()
+        if document:
+            signatures = {".pdf": b"%PDF-", ".jpg": b"\xff\xd8", ".png": b"\x89PNG\r\n\x1a\n"}
+            if not download.content.startswith(signatures[suffix]) or len(download.content) > 20_000_000:
+                await self.send_message(chat_id, "Не удалось открыть файл. Пришлите PDF, JPG или PNG до 20 МБ.")
+                return
         photo_sha256 = hashlib.sha256(download.content).hexdigest()
         if self.ledger.has_photo_receipt(**photo_identity, photo_sha256=photo_sha256):
             await self.send_message(chat_id, DUPLICATE_RECEIPT_TEXT)
@@ -1756,7 +1786,9 @@ class TelegramBot:
         expense_id = None
         try:
             local_path.write_bytes(download.content)
-            receipt, recognition_note = await self._recognize_photo_receipt(local_path)
+            receipt, recognition_note = await self._recognize_photo_receipt(
+                local_path, allow_bank=allow_bank
+            )
             amount = receipt.amount
             note = advance.note if advance else caption or None
             caption_children = self.extract_children(caption)
@@ -1863,7 +1895,7 @@ class TelegramBot:
                 await self.send_message(chat_id, info + " Сервис недоступен. Переснимать не нужно.")
             if owner_id := self.owner_id():
                 name = self.owner_target_name(str(user_id))
-                await self.send_photo(owner_id, str(photo["file_id"]),
+                await notify_owner(owner_id, str(photo["file_id"]),
                                       f"{info}\n{name} · {beneficiary_label}\n{receipt.unavailable}\n"
                                       f"Проверить фото без списания — /check {expense_id}")
             return
@@ -1888,7 +1920,7 @@ class TelegramBot:
         if rejection_reasons:
             reason_text = (
                 "\nПричина: " + "; ".join(rejection_reasons) + "."
-                "\nИсправьте причину отказа и отправьте фото новым сообщением."
+                "\nИсправьте причину отказа и отправьте чек новым сообщением."
             )
         if self.is_owner(user_id):
             keyboard = (
@@ -1928,7 +1960,7 @@ class TelegramBot:
             if owner_id:
                 driver_name = driver.display_name if driver else "Отправитель не определён"
                 self.ledger.set_setting("last_owner_receipt_id", str(expense_id))
-                await self.send_photo(
+                await notify_owner(
                     owner_id,
                     str(photo["file_id"]),
                     f"{status_text}. Новый чек №{expense_id}.{reason_text}\n"
@@ -1937,7 +1969,7 @@ class TelegramBot:
                     self.receipt_actions_keyboard(expense_id),
                 )
 
-    async def _recognize_photo_receipt(self, local_path: Path) -> tuple[ReceiptData, str]:
+    async def _recognize_photo_receipt(self, local_path: Path, *, allow_bank: bool = False) -> tuple[ReceiptData, str]:
         try:
             if self.settings.openai_api_key:
                 receipt = await recognize_receipt(
@@ -1945,6 +1977,7 @@ class TelegramBot:
                     api_key=self.settings.openai_api_key,
                     model=self.settings.openai_model,
                     owner_instructions=self.ledger.owner_instructions(),
+                    allow_bank=allow_bank,
                 )
             else:
                 local = await recognize_receipt_locally(local_path)
@@ -2467,7 +2500,9 @@ class TelegramBot:
             if not expense or not expense.receipt_path or not Path(expense.receipt_path).is_file():
                 await self.send_message(chat_id, "Фото не найдено.")
                 return
-            receipt, summary = await self._recognize_photo_receipt(Path(expense.receipt_path))
+            receipt, summary = await self._recognize_photo_receipt(
+                Path(expense.receipt_path), allow_bank=self.allows_bank_receipts(expense.telegram_user_id)
+            )
             problem = receipt.unavailable or receipt.issue()
             lines = [f"Проверка №{expense.id}. Учёт не изменён.", problem or summary]
             if not problem:
@@ -2652,11 +2687,11 @@ class TelegramBot:
                 return
             await self.send_message(
                 chat_id,
-                f"Выбран раздел «{category_label}». Теперь отправьте фото чека "
+                f"Выбран раздел «{category_label}». Теперь отправьте фото чека или электронную квитанцию (PDF, JPG, PNG) "
                 "и добавьте короткое описание в подписи.\n" + ADVANCE_HELP,
                 self.assistant_keyboard(),
             )
-        elif message.get("photo"):
+        elif message.get("photo") or (message.get("document") and self.allows_bank_receipts(user_id)):
             await self.handle_photo(message)
         elif text.strip().lower() == "несколько детей":
             await self.send_message(

@@ -210,7 +210,7 @@ def test_parallel_handlers_keep_losing_senders_selection_and_only_one_photo(phot
     async def deliver_concurrently():
         ready = asyncio.Barrier(2)
 
-        async def recognize(path):
+        async def recognize(path, *, allow_bank=False):
             await ready.wait()
             return ReceiptData(True, AMOUNT, "Магазин", "питание", (ITEM,), True, "2026-12-25"), ""
 
@@ -723,3 +723,74 @@ def test_new_photo_same_fiscal_document_once(tmp_path):
     assert register(ledger, reference_digest=ref, message_id=53, photo_sha256="b"*64,
                     file_unique_id="photo2", note="Другая подпись").expense_id is None
     assert ledger.report(**PERIOD)[2] == 1
+
+
+@pytest.mark.parametrize("role,as_file,accepted", [
+    ("assistant", True, True), ("assistant", False, True),
+    ("owner", False, True), ("driver", False, False),
+])
+def test_bank_payment_by_role(photo_bot, monkeypatch, role, as_file, accepted):
+    import json
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+
+    uid = 1 if role == "owner" else 22
+    bot = photo_bot({"bank": b"%PDF-1.4" if as_file else b"image"})
+    bot.settings = replace(bot.settings, openai_api_key="test")
+    del bot._recognize_photo_receipt
+    bot.send_receipt_file = AsyncMock()
+    if uid != 1:
+        bot.ledger.upsert_user(telegram_user_id=uid, role=role, display_name="Test", beneficiary=None)
+    bot.ledger.set_setting(f"pending_beneficiary:{uid}", "Семья")
+    message = photo_message(uid, 12, "bank", "bank-file", caption="Обед")
+    if as_file:
+        message["document"] = dict(message.pop("photo")[0], mime_type="application/pdf")
+    data = {"is_receipt": True, "kind": "bank", "paid_out": True, "merchant": "Кафе",
+            "principal": 600, "commission": 3.00, "bank_total": 603.00,
+            "document_date": "2026-01-02", "complete": False, "items": []}
+    response = MagicMock()
+    response.json.return_value = {"output_text": json.dumps(data)}
+    client = MagicMock()
+    post = client.__aenter__.return_value.post = AsyncMock(return_value=response)
+    monkeypatch.setattr("family_finance.openai_receipts.httpx.AsyncClient", lambda **kw: client)
+    asyncio.run(bot.handle_update({"message": message}))
+    content = post.await_args.kwargs["json"]["input"][0]["content"]
+    assert content[1]["type"] == ("input_file" if as_file else "input_image")
+    assert ('kind="bank"' in content[0]["text"]) == accepted
+    row = bot.ledger.get_expense(1)
+    if not accepted:
+        assert row.status == "rejected"
+        assert bot.ledger.report(**PERIOD)[1] == 0
+        return
+    assert row.status == "confirmed" and row.amount == Decimal("603.00")
+    assert [i.total for i in bot.ledger.receipt_items(1)] == [Decimal(600), Decimal("3.00")]
+    if as_file:
+        bot.send_receipt_file.assert_awaited_once()
+    asyncio.run(bot.handle_update({"message": dict(message, message_id=13)}))
+    assert bot.ledger.report(**PERIOD)[1:] == (Decimal("603.00"), 1)
+    if role == "assistant":
+        assert bot.ledger.assistant_balance(uid) == Decimal("-603.00")
+
+
+@pytest.mark.parametrize("changes,expected", [
+    ({"bank_total": None}, "603.00"),
+    ({"commission": None, "principal": None}, "603.00"),
+    ({"bank_total": None, "commission": 0}, "600"),
+    ({"bank_total": 600}, None),
+    ({"paid_out": False}, None),
+    ({"document_date": ""}, None),
+    ({"merchant": None}, None),
+    ({"commission": -1}, None),
+    ({"commission": None, "bank_total": None}, None),
+])
+def test_bank_amount_validation(changes, expected):
+    from family_finance.openai_receipts import _bank_receipt
+
+    receipt = _bank_receipt({"is_receipt": True, "paid_out": True, "merchant": "Кафе",
+                             "document_date": "2026-01-02", "principal": 600,
+                             "commission": "3.00", "bank_total": "603.00", **changes})
+    if expected is None:
+        assert receipt.issue()
+    else:
+        assert not receipt.issue()
+        assert receipt.amount == Decimal(expected)
