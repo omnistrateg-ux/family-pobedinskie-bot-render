@@ -221,7 +221,9 @@ class TelegramBot:
         return {
             "inline_keyboard": [
                 [{"text": "📊 Итог за месяц", "callback_data": "owner:report:all:month"}],
-                [{"text": "🧾 Последние чеки", "callback_data": "owner:receipts:all:30d"}],
+                [{"text": "🧾 Все чеки", "callback_data": "owner:browse:0:0:0:0"}],
+                [{"text": "❌ Отклонённые чеки", "callback_data": "owner:browse:1:0:0:0"}],
+                [{"text": "Последние расходы водителей", "callback_data": "owner:receipts:all:30d"}],
                 [{"text": "👤 По отправителю", "callback_data": "owner:drivers"}],
                 [
                     {
@@ -834,7 +836,7 @@ class TelegramBot:
             receipt_rows.append(
                 [
                     {
-                        "text": "🧾 Показать чеки",
+                        "text": "🧾 Чеки из отчёта",
                         "callback_data": f"owner:receipts:{target}:{period_code}",
                     }
                 ]
@@ -868,7 +870,7 @@ class TelegramBot:
             else "не распознана"
         )
         caption = (
-            f"Чек №{expense.id}\n"
+            f"Чек №{expense.id} — {self.receipt_status_text(expense)}\n"
             f"Дата: {created:%d.%m.%Y %H:%M}\n"
             f"Отправитель: {self.owner_target_name(str(expense.telegram_user_id))}\n"
             f"Графа: {expense.beneficiary}\n"
@@ -979,6 +981,8 @@ class TelegramBot:
     @staticmethod
     def receipt_id_from_text(text: str) -> int | None:
         normalized = text.lower().replace("ё", "е")
+        if match := re.fullmatch(r"\s*(?:(?:покажи|найди|открой)\s+)?№\s*(\d+)[.?! ]*", normalized):
+            return int(match[1])
         digit_patterns = (
             r"\bчек(?:а|у|е|ом)?\s*(?:№|номер)?\s*(\d+)\b",
             r"\bчек(?:а|у|е|ом)?(?:\s+[а-яa-z-]+){0,4}\s+(?:№|номер)\s*(\d+)\b",
@@ -1105,33 +1109,59 @@ class TelegramBot:
             for row in context
         )
 
-    async def explain_receipt_status(self, chat_id: int, expense: Expense) -> None:
-        sender = self.ledger.get_user(expense.telegram_user_id)
-        sender_name = self.owner_target_name(str(expense.telegram_user_id))
+    @staticmethod
+    def receipt_status_text(expense: Expense) -> str:
         if expense.status == "awaiting_ocr":
-            text = f"Чек №{expense.id} от {sender_name} ждёт распознавания. Расход не учтён."
-        elif expense.status == "rejected":
-            reason = expense.rejection_reason or "документ не удалось распознать"
-            text = (
-                f"Чек №{expense.id} от {sender_name} отклонён. "
-                f"Причина: {reason}."
-            )
-        elif expense.status == "pending":
-            missing: list[str] = []
+            return "ждёт распознавания. Расход не учтён."
+        if expense.status == "rejected":
+            reason = (expense.rejection_reason or "причина не сохранена").rstrip(". ")
+            return f"отклонён. Причина: {reason}. Расход не учтён."
+        if expense.status == "pending":
+            missing = []
             if expense.beneficiary == "Не распределено":
                 missing.append("выбрать графу расхода")
             if expense.beneficiary == "Автотранспорт" and not expense.vehicle:
                 missing.append("выбрать автомобиль")
             if expense.vehicle == "Mercedes" and not expense.payment_method:
                 missing.append("указать способ оплаты")
-            text = (
-                f"Чек №{expense.id} от {sender_name} не отклонён, а ждёт уточнения: "
-                + (", ".join(missing) if missing else "завершить распределение")
-                + "."
-            )
-        else:
-            text = f"Чек №{expense.id} от {sender_name} уже принят."
-        await self.send_message(chat_id, text, self.owner_home_keyboard())
+            return "ждёт уточнения: " + (", ".join(missing) or "завершить распределение") + "."
+        return "принят."
+
+    def receipt_summary(self, expense: Expense) -> str:
+        sender = self.owner_target_name(str(expense.telegram_user_id))
+        date = datetime.fromisoformat(expense.created_at).astimezone(MOSCOW_TZ)
+        amount = format_rubles(expense.amount) if expense.amount is not None else "сумма не распознана"
+        merchant = f" · {expense.merchant}" if expense.merchant else ""
+        return (
+            f"Чек №{expense.id} — {self.receipt_status_text(expense)}\n"
+            f"{date:%d.%m.%Y %H:%M} · {sender} · {amount}{merchant}"
+        )
+
+    async def send_receipt_page(
+        self, chat_id: int, rejected_only: bool, start: int, end: int, before_id: int = 0
+    ) -> None:
+        rows = self.ledger.receipt_page(
+            rejected_only=rejected_only, before_id=before_id, start=start, end=end, limit=11
+        )
+        if not rows:
+            await self.send_message(chat_id, "Отклонённых чеков нет." if rejected_only else "Чеков нет.")
+            return
+        text = "Отклонённые чеки" if rejected_only else "Все чеки"
+        buttons = []
+        for row in rows[:10]:
+            summary = self.receipt_summary(row)
+            if len(text) + len(summary) > 3900 and buttons:
+                break
+            text += "\n\n" + summary[:3900]
+            last_id = row.id
+            buttons.append({"text": f"№{row.id}", "callback_data": f"owner:receipt:{row.id}"})
+        keyboard = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+        if last_id != rows[-1].id:
+            keyboard.append([{
+                "text": "Ещё чеки",
+                "callback_data": f"owner:browse:{int(rejected_only)}:{start}:{end}:{last_id}",
+            }])
+        await self.send_message(chat_id, text, {"inline_keyboard": keyboard})
 
     @staticmethod
     def sender_question_from_text(text: str) -> str | None:
@@ -1149,24 +1179,39 @@ class TelegramBot:
         *,
         receipt_id: int | None = None,
     ) -> None:
-        if receipt_id and re.search(r"кто (?:прислал|отправил|отправитель)|чей чек", question, re.I):
-            expense = self.ledger.get_expense(receipt_id)
-            if not expense:
-                await self.send_message(chat_id, "Чек не найден.")
-                return
-            name = self.owner_target_name(str(expense.telegram_user_id))
-            await self.send_message(chat_id, f"Чек №{receipt_id}. {name}" if name == "Отправитель не определён"
-                                    else f"Чек №{receipt_id}. Отправитель — {name}.")
-            return
-        if receipt_id is not None and self.asks_about_receipt_problem(question):
+        if receipt_id is not None:
             expense = self.ledger.get_expense(receipt_id)
             if not expense:
                 await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
                 return
-            await self.explain_receipt_status(chat_id, expense)
-            return
-        if receipt_id is not None and self.asks_to_show_receipt(question):
-            await self.send_owner_receipt(chat_id, receipt_id)
+            if self.asks_to_show_receipt(question) or re.match(
+                r"(?:покажи|найди|открой)\s+№", question, re.I
+            ):
+                await self.send_owner_receipt(chat_id, receipt_id)
+                return
+            if (
+                expense.status != "confirmed"
+                or self.asks_about_receipt_problem(question)
+                or re.fullmatch(r"\s*(?:чек\s*)?(?:№|номер)?\s*\d+[.?! ]*", question, re.I)
+                or not self.settings.openai_api_key
+            ):
+                await self.send_message(chat_id, self.receipt_summary(expense), self.owner_home_keyboard())
+                return
+            if re.search(r"кто (?:прислал|отправил|отправитель)|чей чек", question, re.I):
+                name = self.owner_target_name(str(expense.telegram_user_id))
+                await self.send_message(chat_id, f"Чек №{receipt_id}. {name}" if name == "Отправитель не определён"
+                                        else f"Чек №{receipt_id}. Отправитель — {name}.")
+                return
+        elif match := re.fullmatch(
+            r"(?:(?:покажи|найди|пришли|список)\s+)?(?:все\s+)?(отклоненные\s+|непринятые\s+)?чеки"
+            r"(?:\s+(?:за\s+)?(сегодня|вчера|позавчера|этот месяц|прошлый месяц))?[.?! ]*",
+            question.lower().replace("ё", "е"),
+        ):
+            bounds = self.question_period_bounds(question)
+            await self.send_receipt_page(
+                chat_id, bool(match[1]), int(bounds[0].timestamp()) if bounds else 0,
+                int(bounds[1].timestamp()) if bounds else 0,
+            )
             return
         if not self.settings.openai_api_key:
             await self.send_message(chat_id, "OpenAI API пока не подключён.")
@@ -1182,7 +1227,7 @@ class TelegramBot:
         if receipt_id is not None and not any(
             row.get("record_type") == "expense" for row in context
         ):
-            await self.send_message(chat_id, f"Чек №{receipt_id} не найден.")
+            await self.send_message(chat_id, self.receipt_summary(expense))
             return
         if period and not self.context_has_accounting_records(context) and not (
             re.search(r"остат|баланс", question, re.IGNORECASE)
@@ -1255,6 +1300,9 @@ class TelegramBot:
         chat_id = int(callback.get("message", {}).get("chat", {}).get("id", self.owner_id()))
         await self.api("answerCallbackQuery", callback_query_id=callback["id"])
         self.ledger.clear_owner_input(int(callback["from"]["id"]))
+        if match := re.fullmatch(r"owner:browse:([01]):(\d+):(\d+):(\d+)", data):
+            await self.send_receipt_page(chat_id, match[1] == "1", int(match[2]), int(match[3]), int(match[4]))
+            return
         if data == "owner:panel":
             await self.send_owner_panel(chat_id)
             return

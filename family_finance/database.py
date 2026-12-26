@@ -1632,6 +1632,27 @@ class Ledger:
             ).fetchone()
         return self._expense_from_row(row) if row else None
 
+    def receipt_page(
+        self, *, rejected_only: bool, before_id: int, start: int, end: int, limit: int
+    ) -> list[Expense]:
+        """Browse saved records independently of the confirmed-only accounting queries."""
+        filters = []
+        params = []
+        if rejected_only:
+            filters.append("status = 'rejected'")
+        if before_id:
+            filters.append("id < ?")
+            params.append(before_id)
+        if end:
+            filters.append("datetime(created_at) >= datetime(?, 'unixepoch') AND datetime(created_at) < datetime(?, 'unixepoch')")
+            params.extend((start, end))
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM expenses{where} ORDER BY id DESC LIMIT ?", [*params, limit]
+            ).fetchall()
+        return [self._expense_from_row(row) for row in rows]
+
     def recent_expenses(self, telegram_user_id: int, limit: int = 10) -> list[Expense]:
         with self.connect() as connection:
             rows = connection.execute(

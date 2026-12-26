@@ -753,3 +753,60 @@ def test_ai_balance_references_and_previous_reply():
     assert _render_balances("- [[BAL1:opening]] – [[BAL1:closing]]", fields) == (
         "- ⚪ 0,00 ₽ – 🔴 −5,50 ₽"
     )
+
+
+def owner_query(bot, text, reply=None):
+    message = {"message_id": 88, "chat": {"id": 1}, "from": {"id": 1}, "text": text}
+    if reply:
+        message["reply_to_message"] = {"caption": reply}
+    bot.send_message.reset_mock()
+    asyncio.run(bot.handle_update({"message": message}))
+    return bot.send_message.await_args_list[0].args[1]
+
+
+def test_owner_finds_rejected_reply_and_photo_without_changing_totals(bot, tmp_path):
+    from dataclasses import replace
+
+    bot.settings = replace(bot.settings, openai_api_key="test")
+    path = tmp_path / "receipt.jpg"
+    path.touch()
+    bot.send_local_photo = AsyncMock()
+    with bot.ledger.connect() as db:
+        db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('expenses',135)")
+    reason = "нужен документ целиком, от шапки до нижнего края"
+    assert bot.ledger.add_expense(
+        telegram_user_id=2, beneficiary="Автотранспорт", amount=Decimal("1200"),
+        merchant="Магазин", status="rejected", rejection_reason=reason, receipt_path=str(path),
+    ) == 136
+    for result in (
+        owner_query(bot, "Я про этот чек", "❌ Не принято. Новый чек №136."),
+        owner_query(bot, "Почему чек №136 не принят?"),
+        owner_query(bot, "№136"),
+    ):
+        assert "№136" in result and reason in result and "1 200" in result
+    owner_query(bot, "Покажи чек №136")
+    assert reason in bot.send_local_photo.await_args.args[2]
+    assert "не найден" in owner_query(bot, "Чек №137")
+    assert bot.ledger.report(start_iso="2000-01-01", end_iso="2100-01-01")[1:] == (0, 0)
+    assert not any(row["record_type"] == "expense" for row in bot.ledger.finance_question_context())
+
+
+def test_owner_receipt_pages_and_status_without_ai(bot):
+    for status, label in [
+        ("confirmed", "принят"), ("pending", "ждёт уточнения"),
+        ("awaiting_ocr", "ждёт распознавания"), ("rejected", "причина не сохранена"),
+    ]:
+        rid = bot.ledger.add_expense(telegram_user_id=2, beneficiary="Офис", status=status)
+        assert label in owner_query(bot, f"Чек №{rid}")
+    assert all(f"№{n}" in owner_query(bot, "Все чеки") for n in range(1, 5))
+    for _ in range(10):
+        expense(bot.ledger)
+    rejected = owner_query(bot, "Покажи отклонённые чеки")
+    assert "№4" in rejected and "№1" not in rejected
+    first = owner_query(bot, "Найди все чеки")
+    assert "№14" in first and "№4" not in first
+    data = bot.send_message.await_args.args[2]["inline_keyboard"][-1][0]["callback_data"]
+    asyncio.run(bot.handle_callback({"id": "test", "from": {"id": 1}, "data": data,
+                                     "message": {"chat": {"id": 1}}}))
+    second = bot.send_message.await_args.args[1]
+    assert "№4" in second and "№5" not in second
